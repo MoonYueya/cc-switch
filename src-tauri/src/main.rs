@@ -1,7 +1,33 @@
 // Prevents additional console window on Windows in release, DO NOT REMOVE!!
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[cfg(windows)]
+fn prepare_stream_test() -> std::io::Result<()> {
+    use std::{env, fs, io, os::windows::fs::MetadataExt};
+    let home = env::current_exe()?.with_file_name("test-data");
+    if home.to_str().is_none() { return Err(io::Error::other("invalid test path")); }
+    for path in [&home, &home.join(".cc-switch"), &home.join("WebView2")] {
+        fs::create_dir_all(path)?;
+        if fs::symlink_metadata(path)?.file_attributes() & 0x400 != 0 {
+            return Err(io::Error::other("test directory is a reparse point"));
+        }
+    }
+    for name in ["CC_SWITCH_TEST_HOME", "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA"] {
+        env::set_var(name, &home);
+    }
+    env::set_var("WEBVIEW2_USER_DATA_FOLDER", home.join("WebView2"));
+    for name in ["CODEX_HOME", "CLAUDE_CONFIG_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME"] {
+        env::remove_var(name);
+    }
+    env::set_current_dir(&home)?;
+    Ok(())
+}
+
 fn main() {
+    #[cfg(windows)]
+    if cc_switch_lib::STREAM_TEST && prepare_stream_test().is_err() {
+        std::process::exit(1);
+    }
     #[cfg(target_os = "linux")]
     {
         // AppImage 的 GTK 启动钩子 (linuxdeploy-plugin-gtk.sh) 会无条件

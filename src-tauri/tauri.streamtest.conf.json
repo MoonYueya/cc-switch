@@ -1,0 +1,11 @@
+{
+  "productName": "CC Switch Test",
+  "identifier": "com.ccswitch.desktop.streamtest",
+  "build": { "devUrl": null, "beforeDevCommand": null, "frontendDist": "../dist" },
+  "app": {
+    "windows": [{ "label": "main", "title": "CC Switch Test", "decorations": false, "shadow": true, "visible": false, "width": 1100, "height": 650, "minWidth": 1000, "minHeight": 560, "center": true }],
+    "security": { "csp": "default-src 'self'; img-src 'self' data: blob:; script-src 'self' 'sha256-ls27Lc1OytcVawXPVMplz6LyKz2i9KYAVBw3u79qyB4='; style-src 'self' 'unsafe-inline'; connect-src 'self' ipc: http://ipc.localhost" }
+  },
+  "bundle": { "active": false, "createUpdaterArtifacts": false },
+  "plugins": { "deep-link": { "desktop": { "schemes": ["ccswitch-streamtest"] } }, "updater": null }
+}

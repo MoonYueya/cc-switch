@@ -2350,6 +2350,14 @@
     "inactiveFieldCopied": "Copiado",
     "upstreamFormatCopilotRouteHint": "Todos os modos exigem roteamento, que injeta as credenciais da conta Copilot. Um protocolo escolhido explicitamente falha em modelos que não o suportam.",
     "maxOutputTokensWarning": "Não exceda o limite real de saída do modelo ou gateway, ou as solicitações retornarão 400.",
+    "largeRequests": {
+      "paused": "A seleção foi mantida, mas está inativa. Defina o streaming de saída como “Não alterar”, desative a URL completa e remova as substituições de requisição.",
+      "label": "Requisições grandes",
+      "help": "Apenas para repasse nativo de Responses. Desative a URL completa e as substituições de requisição e deixe o streaming de saída em Automático. Envie o zstd original apenas a provedores compatíveis.",
+      "off": "Desativado (padrão)",
+      "plain": "Transmitir sem compressão",
+      "zstd": "Repassar zstd original (requer suporte do provedor)"
+    },
     "routeOnlySettingsHint": "As configurações abaixo só se aplicam nos modos de roteamento e Agregação."
   },
   "geminiConfig": {

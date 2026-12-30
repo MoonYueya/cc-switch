@@ -749,6 +749,18 @@ pub struct ProviderMeta {
     /// Custom User-Agent for local proxy routing.
     #[serde(rename = "customUserAgent", skip_serializing_if = "Option::is_none")]
     pub custom_user_agent: Option<String>,
+    /// Opt in to single-use large native Codex Responses uploads.
+    #[serde(
+        rename = "allowLargeCodexResponses",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub allow_large_codex_responses: Option<bool>,
+    /// Preserve validated zstd only for otherwise authorized large uploads.
+    #[serde(
+        rename = "acceptZstdCodexResponses",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub accept_zstd_codex_responses: Option<bool>,
     /// Local proxy request overrides applied to the transformed upstream request.
     #[serde(
         rename = "localProxyRequestOverrides",

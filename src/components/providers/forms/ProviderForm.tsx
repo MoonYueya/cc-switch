@@ -148,6 +148,7 @@ import { GrokBuildProviderForm } from "./GrokBuildProviderForm";
 import {
   CodexFormFields,
   type CodexFormFieldsActions,
+  type LargeCodexMode,
 } from "./CodexFormFields";
 import { GeminiFormFields } from "./GeminiFormFields";
 import { KimiProviderForm } from "./KimiProviderForm";
@@ -500,6 +501,13 @@ function ProviderFormFull({
     initialCodexOfficialIdentity !== "api_key";
   const isDarkMode = useDarkMode();
 
+  const initialLargeCodexMode: LargeCodexMode =
+    initialData?.meta?.allowLargeCodexResponses !== true
+      ? "off"
+      : initialData.meta.acceptZstdCodexResponses === true
+        ? "zstd"
+        : "plain";
+  const [largeCodexMode, setLargeCodexMode] = useState(initialLargeCodexMode);
   const [selectedPresetId, setSelectedPresetId] = useState<string | null>(
     initialData ? null : "custom",
   );
@@ -555,6 +563,8 @@ function ProviderFormFull({
     }
     stateSyncedFor.current = { appId, initialData, supportsFullUrl };
     setSelectedPresetId(initialData ? null : "custom");
+    setLargeCodexMode(initialLargeCodexMode);
+    setLocalCodexApiFormat(initialCodexApiFormat);
     setActivePreset(null);
 
     if (!initialData) {
@@ -1548,6 +1558,24 @@ function ProviderFormFull({
 
   const shouldApplyLocalProxyRequestOverrides =
     (appId === "claude" || appId === "codex") && category !== "official";
+  // Persist the native provider's preference separately from runtime eligibility.
+  const supportsLargeCodexRequests =
+    appId === "codex" &&
+    category !== "official" &&
+    !isCodexOfficialProvider &&
+    !isXaiOauthProvider &&
+    !isCopilotProvider &&
+    localCodexApiFormat === "openai_responses";
+  const requestOverrides = useMemo(
+    () => buildLocalProxyRequestOverrides(localProxyHeadersOverride, localProxyBodyOverride),
+    [localProxyHeadersOverride, localProxyBodyOverride],
+  );
+  const largeCodexPaused = Boolean(
+    localIsFullUrl ||
+      upstreamStreamMode !== "auto" ||
+      requestOverrides.overrides ||
+      requestOverrides.error,
+  );
   const isAgyGateway = appId === "agy" && category !== "official";
 
   // ---- 保存校验 ----
@@ -2370,11 +2398,16 @@ function ProviderFormFull({
           ? customUserAgent.trim() || undefined
           : undefined,
       localProxyRequestOverrides: shouldApplyLocalProxyRequestOverrides
-        ? buildLocalProxyRequestOverrides(
-            localProxyHeadersOverride,
-            localProxyBodyOverride,
-          ).overrides
+        ? requestOverrides.overrides
         : undefined,
+      ...(appId === "codex" && {
+        allowLargeCodexResponses:
+          (supportsLargeCodexRequests && largeCodexMode !== "off") ||
+          undefined,
+        acceptZstdCodexResponses:
+          (supportsLargeCodexRequests && largeCodexMode === "zstd") ||
+          undefined,
+      }),
       upstreamStreamMode:
         shouldApplyLocalProxyRequestOverrides || isAgyGateway
           ? upstreamStreamModeMeta(upstreamStreamMode)
@@ -2583,6 +2616,7 @@ function ProviderFormFull({
 
   const handlePresetChange = (value: string) => {
     setSelectedPresetId(value);
+    setLargeCodexMode("off");
     // Stack 模型是这家自己的：换预设后回到跟着新预设的模型映射。
     setClaudeStackRows(null);
     if (value === "custom") {
@@ -3035,6 +3069,14 @@ function ProviderFormFull({
                 agentMaxThreads={codexAgentMaxThreads}
                 multiAgentV2Total={codexMultiAgentV2Total}
                 onAgentMaxThreadsChange={handleCodexAgentMaxThreadsChange}
+                largeCodexMode={supportsLargeCodexRequests ? largeCodexMode : "off"}
+                largeCodexPaused={largeCodexPaused}
+                onLargeCodexModeChange={
+                  supportsLargeCodexRequests &&
+                  (!largeCodexPaused || largeCodexMode !== "off")
+                    ? setLargeCodexMode
+                    : undefined
+                }
                 apiFormat={localCodexApiFormat}
                 onApiFormatChange={handleCodexApiFormatChange}
                 copilotApiFormat={effectiveCodexCopilotApiFormat}

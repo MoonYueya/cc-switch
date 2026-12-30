@@ -256,6 +256,9 @@ export interface ProviderMeta {
   localProxyRequestOverrides?: LocalProxyRequestOverrides;
   // Upstream streaming for the local proxy; the proxy restores the client's own shape.
   upstreamStreamMode?: UpstreamStreamMode;
+  // Native Codex Responses pass-through only. zstd requires both opt-ins.
+  allowLargeCodexResponses?: boolean;
+  acceptZstdCodexResponses?: boolean;
   // Whether this provider is currently projected into an additive app's live config.
   liveConfigManaged?: boolean;
   // Source format is needed for package-less OpenCode built-in overrides.

@@ -40,6 +40,7 @@ use super::{
     },
     types::{
         CopilotOptimizerConfig, OptimizerConfig, PrivacyFilterConfig, ProxyStatus, RectifierConfig,
+        SystemPromptConfig,
     },
     upstream_stream_mode::{self, UpstreamStreamMode, UpstreamWire},
     ProxyError,
@@ -66,6 +67,46 @@ use headers::*;
 use http::Extensions;
 use opencode::*;
 pub use request_body::ForwardBody;
+
+/// Internal only: no client header can authorize an upload. Cloned extensions
+/// share a single source; the projection must never become the wire body.
+#[derive(Clone)]
+pub(super) struct LargeUpload {
+    projection: Value,
+    source: Arc<std::sync::Mutex<Option<super::large_responses::LargeBody>>>,
+}
+
+/// Internal wire choice, never inferred from incoming headers or URL.
+#[derive(Clone)]
+struct PreserveLargeZstd;
+
+impl LargeUpload {
+    pub(super) fn attach(ext: &mut Extensions, source: super::large_responses::LargeBody) -> Value {
+        let projection = source.projection.clone();
+        ext.insert(Self {
+            projection: projection.clone(),
+            source: Arc::new(std::sync::Mutex::new(Some(source))),
+        });
+        projection
+    }
+
+    fn denied() -> ProxyError {
+        ProxyError::RequestBodyTooLarge(super::handlers::MAX_REQUEST_BODY_BYTES)
+    }
+
+    fn allowed(provider: &Provider) -> bool {
+        provider.meta.as_ref().is_some_and(|meta| {
+            meta.allow_large_codex_responses == Some(true)
+                && meta.local_proxy_request_overrides.is_none()
+                && meta.upstream_stream_mode.is_none()
+                && meta.is_full_url != Some(true)
+        }) && !provider.is_codex_oauth()
+            && !provider.is_xai_oauth()
+            && !provider.is_github_copilot()
+            && !super::providers::is_codex_official_provider(provider)
+            && !is_bedrock_provider(provider)
+    }
+}
 use request_body::*;
 use response_check::*;
 use serde_json::Value;
@@ -214,6 +255,10 @@ pub struct RequestForwarder {
     last_outbound_model: std::sync::Mutex<Option<String>>,
     /// 隐私过滤配置。在 [`Self::forward`] 里对定稿的上游请求体执行，每次尝试都会执行。
     privacy_filter: PrivacyFilterConfig,
+    /// 系统提示词捕获与覆盖配置。在 [`Self::forward`] 里、协议转换之前对 Anthropic
+    /// 请求体的 `system` 执行（仅 Claude Code / Claude Desktop），每次尝试都会执行。
+    system_prompt: SystemPromptConfig,
+    prompt_hits: std::sync::Once,
     #[cfg(test)]
     test_copilot_auth: Option<Arc<RwLock<CopilotAuthManager>>>,
     #[cfg(test)]
@@ -380,6 +425,8 @@ impl RequestForwarder {
             failover_chain: false,
             last_outbound_model: std::sync::Mutex::new(None),
             privacy_filter: PrivacyFilterConfig::default(),
+            system_prompt: SystemPromptConfig::default(),
+            prompt_hits: std::sync::Once::new(),
             #[cfg(test)]
             test_copilot_auth: None,
             #[cfg(test)]
@@ -415,6 +462,32 @@ impl RequestForwarder {
     pub fn privacy_filter(mut self, config: PrivacyFilterConfig) -> Self {
         self.privacy_filter = config;
         self
+    }
+
+    /// 设置系统提示词捕获与覆盖配置
+    pub fn system_prompt(mut self, config: SystemPromptConfig) -> Self {
+        self.system_prompt = config;
+        self
+    }
+
+    /// 系统提示词处理：在协议转换和协议特定改写之前，请求体仍是 Anthropic Messages
+    /// 形状（`system` 字段）。只对 Claude Code / Claude Desktop 生效，其余应用直接返回。
+    fn apply_system_prompt(&self, app_type: &AppType, body: &mut Value) {
+        let Some(applied) = super::system_prompt::handle(app_type, body, &self.system_prompt)
+        else {
+            return;
+        };
+        // One forwarder per client request, even when a provider fails over.
+        self.prompt_hits
+            .call_once(|| super::system_prompt::record_hits(&applied.rule_ids));
+        log::info!(
+            "[{}] System prompt override applied: rules={}, mode={}, {} -> {} chars",
+            app_type.as_str(),
+            applied.rule_ids.len(),
+            applied.mode.as_str(),
+            applied.before_chars,
+            applied.after_chars
+        );
     }
 
     fn prepare_provider_body(&self, body: &mut Value, provider: &Provider) {
@@ -849,6 +922,27 @@ impl RequestForwarder {
             });
         }
 
+        let single_use = extensions.get::<LargeUpload>().is_some();
+        if single_use
+            && (!matches!(app_type, AppType::Codex)
+                || method != http::Method::POST
+                || endpoint.split('?').next() != Some("/responses")
+                || providers.len() != 1
+                || !LargeUpload::allowed(&providers[0])
+                || self.stack_request
+                || self.privacy_filter.enabled
+                || self.system_prompt.enabled
+                || self.system_prompt.capture_enabled)
+        {
+            return Err(self
+                .finish_neutral_failure(LargeUpload::denied(), &providers[0])
+                .await);
+        }
+
+        // 每次尝试都会重建请求体，但捕获计数只对应一次客户端请求。
+        if self.system_prompt.capture_enabled {
+            super::system_prompt::capture(app_type, body.initial());
+        }
         let mut last_error = None;
         let mut last_provider = None;
         let mut attempted_providers = 0usize;
@@ -948,6 +1042,9 @@ impl RequestForwarder {
                             attempted_codex_upstream_format,
                         )
                         .await);
+                }
+                Err(e) if single_use => {
+                    return Err(self.finish_neutral_failure(e, provider).await);
                 }
                 Err(mut e) => {
                     // Reconstruct at most once, and only after an error-only rectifier
@@ -1587,6 +1684,15 @@ impl RequestForwarder {
                 && super::providers::should_convert_codex_responses_to_gemini_native(
                     provider, endpoint,
                 );
+        let large_upload = extensions.get::<LargeUpload>();
+        if large_upload.is_some()
+            && (is_copilot
+                || codex_responses_to_chat
+                || codex_responses_to_anthropic
+                || codex_responses_to_gemini_native)
+        {
+            return Err(LargeUpload::denied());
+        }
         let mut copilot_endpoint_override: Option<String> = None;
         let codex_official_auth_passthrough = matches!(app_type, AppType::Codex)
             && super::providers::is_codex_official_provider(provider);
@@ -1680,6 +1786,9 @@ impl RequestForwarder {
 
         // 与 CCH 对齐：请求前不做 thinking 主动改写（仅保留兼容入口）
         let mut mapped_body = normalize_thinking_type(mapped_body);
+        // 系统提示词覆盖：在隐私过滤和协议转换之前，请求体仍分得清客户端格式的
+        // `system` 字段（字符串或 text 块数组）。
+        self.apply_system_prompt(app_type, &mut mapped_body);
         // 隐私过滤第一遍：必须在 Copilot 分类 / 合并和内容派生的请求 ID 之前
         self.apply_privacy_filter(app_type, &mut mapped_body, "client");
         let mut privacy_dirty = false;
@@ -2674,7 +2783,17 @@ impl RequestForwarder {
 
         // 序列化请求体。GET/HEAD 是 idempotent/safe 方法，按 HTTP 语义不应携带 body；
         // 强行附带 JSON body 会让某些上游（如 Google Gemini 的 models.list）拒绝请求。
-        let body_bytes = if matches!(method, &http::Method::GET | &http::Method::HEAD) {
+        let body_bytes = if let Some(upload) = large_upload {
+            // All standard mapping and header/auth preparation still runs. Refuse
+            // rather than passing through a body that requires any mutation.
+            if codex_upstream_format != Some(CodexUpstreamFormat::NativeResponses)
+                || privacy_dirty
+                || upload.projection != filtered_body
+            {
+                return Err(LargeUpload::denied());
+            }
+            Vec::new()
+        } else if matches!(method, &http::Method::GET | &http::Method::HEAD) {
             Vec::new()
         } else {
             serde_json::to_vec(&filtered_body).map_err(|e| {
@@ -2787,6 +2906,22 @@ impl RequestForwarder {
             is_copilot,
         );
 
+        // Only after native format, projection and privacy checks. The clone
+        // shares the one-shot source, not a second copy of the wire body.
+        let mut wire_extensions;
+        let extensions = if large_upload.is_some()
+            && provider
+                .meta
+                .as_ref()
+                .and_then(|m| m.accept_zstd_codex_responses)
+                == Some(true)
+        {
+            wire_extensions = extensions.clone();
+            wire_extensions.insert(PreserveLargeZstd);
+            &wire_extensions
+        } else {
+            extensions
+        };
         let mut response = self
             .send_upstream(
                 &url,

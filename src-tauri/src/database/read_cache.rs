@@ -186,6 +186,7 @@ mod tests {
             "optimizer_config",
             "copilot_optimizer_config",
             "privacy_filter_config",
+            "system_prompt_config",
         ] {
             db.get_setting(key).unwrap();
         }
@@ -216,6 +217,7 @@ mod tests {
             worker_db.get_optimizer_config().unwrap();
             worker_db.get_copilot_optimizer_config().unwrap();
             worker_db.get_privacy_filter_config().unwrap();
+            worker_db.get_system_prompt_config().unwrap();
             worker_db
                 .cached_model_pricing("unknown-test-model")
                 .unwrap();
@@ -286,6 +288,14 @@ mod tests {
                 .unwrap();
             assert!(!db.get_privacy_filter_config().unwrap().enabled);
         }
+        assert!(!db.get_system_prompt_config().unwrap().enabled);
+        let cfg: crate::proxy::types::SystemPromptConfig = serde_json::from_value(serde_json::json!({"enabled":true,"combineSections":true,"rules":[{"id":"demo","enabled":true,"mode":"replaceSection","sectionTag":"style","matchText":"<style>","prompt":"简洁"}]})).unwrap();
+        db.set_system_prompt_config(&cfg).unwrap();
+        let saved = db.get_system_prompt_config().unwrap();
+        assert!(saved.enabled);
+        assert_eq!(saved.combine_sections, Some(true));
+        assert_eq!(saved.rules[0].prompt, "简洁");
+        assert_eq!(saved.rules[0].section_tag, "style");
 
         assert!(db.cached_model_pricing("cache-fixture").unwrap().is_none());
         db.conn.lock().unwrap().execute("INSERT INTO model_pricing (model_id, display_name, input_cost_per_million, output_cost_per_million) VALUES ('cache-fixture', 'test', '3', '6')", []).unwrap();

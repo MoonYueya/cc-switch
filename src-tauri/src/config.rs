@@ -329,6 +329,9 @@ pub(crate) fn get_default_app_config_dir() -> PathBuf {
 
 /// 获取应用配置目录路径 (~/.cc-switch)
 pub fn get_app_config_dir() -> PathBuf {
+    if crate::STREAM_TEST {
+        return test_home_override().expect("missing isolated test home").join(".cc-switch");
+    }
     if let Some(custom) = crate::app_store::get_app_config_dir_override() {
         return custom;
     }

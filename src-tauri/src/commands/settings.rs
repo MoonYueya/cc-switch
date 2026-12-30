@@ -1275,6 +1275,36 @@ pub async fn preview_privacy_filter(
 }
 
 #[tauri::command]
+pub async fn get_system_prompt_config(
+    state: tauri::State<'_, crate::AppState>,
+) -> Result<crate::proxy::types::SystemPromptConfig, AppError> {
+    state.db.get_system_prompt_config()
+}
+
+#[tauri::command]
+pub async fn set_system_prompt_config(
+    state: tauri::State<'_, crate::AppState>,
+    config: crate::proxy::types::SystemPromptConfig,
+) -> Result<bool, String> {
+    crate::proxy::system_prompt::validate_config(&config).map_err(|e| e.to_string())?;
+    state.db.set_system_prompt_config(&config)?;
+    Ok(true)
+}
+
+/// 最近经过本地路由（Claude Code / Claude Desktop）的系统提示词（仅内存）
+#[tauri::command]
+pub fn get_captured_system_prompts(
+    revision: Option<String>,
+) -> Option<crate::proxy::system_prompt::CaptureSnapshot> {
+    crate::proxy::system_prompt::snapshot(revision.as_deref())
+}
+
+#[tauri::command]
+pub fn clear_captured_system_prompts() {
+    crate::proxy::system_prompt::clear();
+}
+
+#[tauri::command]
 pub async fn get_log_config(
     state: tauri::State<'_, crate::AppState>,
 ) -> Result<crate::proxy::types::LogConfig, AppError> {

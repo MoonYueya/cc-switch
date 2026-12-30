@@ -1279,6 +1279,95 @@ impl ResponsesEndpoint {
     }
 }
 
+// Charge allocated capacity, not Content-Length. Small requests use a separate
+// pool and move their entire charge out of it when crossing the threshold.
+const INPUT_UNIT: usize = 64 * 1024;
+const SMALL_INPUT_UNITS: usize = 16;
+static SMALL_INPUT: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(16 * SMALL_INPUT_UNITS);
+static BULK_INPUT: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(2 * MAX_REQUEST_BODY_BYTES / INPUT_UNIT);
+
+struct ChargedInput {
+    data: Vec<u8>,
+    charge: tokio::sync::SemaphorePermit<'static>,
+}
+
+impl AsRef<[u8]> for ChargedInput {
+    fn as_ref(&self) -> &[u8] {
+        &self.data
+    }
+}
+
+fn decoder_busy() -> axum::response::Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        [(http::header::RETRY_AFTER, "1")],
+        Json(json!({"error": {"message": "Request decoder busy"}})),
+    )
+        .into_response()
+}
+
+async fn read_candidate_input(
+    body: axum::body::Body,
+    limit: usize,
+    small: &'static tokio::sync::Semaphore,
+    bulk: &'static tokio::sync::Semaphore,
+) -> Result<Bytes, axum::response::Response> {
+    let mut stream = body.into_data_stream();
+    let mut input = ChargedInput {
+        data: Vec::new(),
+        charge: small.try_acquire_many(0).map_err(|_| decoder_busy())?,
+    };
+    let mut in_small = true;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| {
+            ProxyError::Internal(format!("Failed to read request body: {e}")).into_response()
+        })?;
+        if chunk.len() > limit - input.data.len() {
+            return Err(ProxyError::RequestBodyTooLarge(limit).into_response());
+        }
+        let len = input.data.len() + chunk.len();
+        let needed = len.div_ceil(INPUT_UNIT);
+        let held = input.charge.num_permits();
+        if needed > held {
+            // Bound reallocations for fragmented uploads. Never wait while
+            // holding a partial body or allocate before obtaining its budget.
+            let cap = if needed <= SMALL_INPUT_UNITS {
+                SMALL_INPUT_UNITS
+            } else {
+                limit.div_ceil(INPUT_UNIT)
+            };
+            let units = needed.max(held + held / 2).min(cap);
+            let extra = (units - held) as u32;
+            if in_small {
+                if let Some(more) = (units <= SMALL_INPUT_UNITS)
+                    .then(|| small.try_acquire_many(extra).ok())
+                    .flatten()
+                {
+                    input.charge.merge(more);
+                } else {
+                    input.charge = bulk
+                        .try_acquire_many(units as u32)
+                        .map_err(|_| decoder_busy())?;
+                    in_small = false;
+                }
+            } else {
+                input
+                    .charge
+                    .merge(bulk.try_acquire_many(extra).map_err(|_| decoder_busy())?);
+            }
+            input
+                .data
+                .reserve_exact(units * INPUT_UNIT - input.data.len());
+        }
+        input.data.extend_from_slice(&chunk);
+    }
+    // Keep the charge through blocking inspection, forwarding and Bytes clones,
+    // even if the request future is cancelled before the worker exits.
+    Ok(Bytes::from_owner(input))
+}
+
 async fn handle_responses_for_app(
     state: ProxyState,
     request: axum::extract::Request,
@@ -1291,28 +1380,123 @@ async fn handle_responses_for_app(
     let method = parts.method.clone();
     let uri = parts.uri;
     let mut headers = parts.headers;
-    let extensions = parts.extensions;
-    let body_bytes = read_request_body_limited(req_body, MAX_REQUEST_BODY_BYTES).await?;
-    let body_bytes = decode_codex_request_body(&mut headers, body_bytes)?;
-    let mut body: Value = serde_json::from_slice(&body_bytes)
-        .map_err(|e| ProxyError::InvalidRequest(format!("Failed to parse request body: {e}")))?;
+    let mut extensions = parts.extensions;
+    let candidate = matches!(app_type, AppType::Codex)
+        && method == http::Method::POST
+        && responses_endpoint == ResponsesEndpoint::Responses
+        && headers
+            .get_all(http::header::CONTENT_ENCODING)
+            .iter()
+            .count()
+            == 1
+        && headers
+            .get(http::header::CONTENT_ENCODING)
+            .and_then(|h| h.to_str().ok())
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("zstd"));
+    let body_bytes = if candidate {
+        match read_candidate_input(req_body, MAX_REQUEST_BODY_BYTES, &SMALL_INPUT, &BULK_INPUT)
+            .await
+        {
+            Ok(bytes) => bytes,
+            Err(response) => return Ok(response),
+        }
+    } else {
+        read_request_body_limited(req_body, MAX_REQUEST_BODY_BYTES).await?
+    };
+    use super::large_responses::{inspect, InspectError, Inspection};
+    let known_small = candidate
+        && zstd::zstd_safe::get_frame_content_size(&body_bytes)
+            .is_ok_and(|n| n.is_some_and(|n| n <= MAX_REQUEST_BODY_BYTES as u64))
+        && zstd::zstd_safe::find_frame_compressed_size(&body_bytes) == Ok(body_bytes.len());
+    // Streaming encoders often omit the frame size. Decode tiny bodies just
+    // once, without competing for a large upload slot. A probe hitting its
+    // ceiling is not a rejection: inspect the original, unchanged input.
+    let probe_limit = SMALL_INPUT_UNITS * INPUT_UNIT;
+    let decoded = if candidate && !known_small && body_bytes.len() <= probe_limit {
+        match decompress_body_with_limit("zstd", &body_bytes, probe_limit) {
+            Ok(Some(decoded)) => Some(decoded),
+            Err(DecompressError::TooLarge { .. }) => None,
+            _ => {
+                return Err(ProxyError::InvalidRequest(
+                    "Invalid zstd request body".into(),
+                ))
+            }
+        }
+    } else {
+        None
+    };
+    let inspected = if let Some(decoded) = decoded {
+        drop(body_bytes);
+        headers.remove(http::header::CONTENT_ENCODING);
+        headers.remove(http::header::CONTENT_LENGTH);
+        headers.remove(http::header::TRANSFER_ENCODING);
+        Inspection::Small(Bytes::from(decoded))
+    } else if candidate && !known_small {
+        match inspect(body_bytes).await {
+            Ok(result) => result,
+            Err(InspectError::Busy) => return Ok(decoder_busy()),
+            Err(InspectError::TooLarge) => {
+                // Input already passed the independent compressed limit.
+                return Err(ProxyError::RequestBodyTooLarge(
+                    super::large_responses::MAX_DECODED,
+                ));
+            }
+            Err(InspectError::Unsupported) => {
+                return Err(ProxyError::RequestBodyTooLarge(MAX_REQUEST_BODY_BYTES));
+            }
+            Err(InspectError::InvalidZstd) => {
+                return Err(ProxyError::InvalidRequest(
+                    "Invalid zstd request body".into(),
+                ));
+            }
+            Err(InspectError::Worker) => {
+                return Err(ProxyError::Internal("Request inspection failed".into()));
+            }
+        }
+    } else {
+        Inspection::Small(body_bytes)
+    };
+    let (mut body, body_bytes): (Value, Bytes) = match inspected {
+        Inspection::Small(bytes) => {
+            let bytes = decode_codex_request_body(&mut headers, bytes)?;
+            let parsed = serde_json::from_slice(&bytes).map_err(|e| {
+                ProxyError::InvalidRequest(format!("Failed to parse request body: {e}"))
+            })?;
+            (parsed, bytes)
+        }
+        Inspection::Large(upload) => {
+            use crate::mode::stack::{decode, Decoded};
+            if !matches!(decode(&app_type, &upload.model), Decoded::Plain) {
+                return Err(ProxyError::RequestBodyTooLarge(MAX_REQUEST_BODY_BYTES));
+            }
+            headers.remove(http::header::CONTENT_ENCODING);
+            headers.remove(http::header::CONTENT_LENGTH);
+            headers.remove(http::header::TRANSFER_ENCODING);
+            let projection = super::forwarder::LargeUpload::attach(&mut extensions, upload);
+            (projection, Bytes::new())
+        }
+    };
     // 换模型触发的回合前压缩：失败后要改发给新模型，先留一份原始请求（都是引用计数或小对象）。
-    let preturn_switch = (matches!(app_type, AppType::Codex)
+    let preturn_thread = (matches!(app_type, AppType::Codex)
         && responses_endpoint == ResponsesEndpoint::Responses)
         .then(|| codex_preturn_reroute::switch_compaction_thread(&body, &headers))
-        .flatten()
-        .map(|thread_id| PreturnSwitchReplay {
-            thread_id,
-            client_model: body
-                .get("model")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string(),
-            method: method.clone(),
-            headers: headers.clone(),
-            extensions: extensions.clone(),
-            bytes: body_bytes.clone(),
-        });
+        .flatten();
+    // A single-use upload has no replay bytes for the previous-model fallback.
+    if preturn_thread.is_some() && extensions.get::<super::forwarder::LargeUpload>().is_some() {
+        return Err(ProxyError::RequestBodyTooLarge(MAX_REQUEST_BODY_BYTES));
+    }
+    let preturn_switch = preturn_thread.map(|thread_id| PreturnSwitchReplay {
+        thread_id,
+        client_model: body
+            .get("model")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        method: method.clone(),
+        headers: headers.clone(),
+        extensions: extensions.clone(),
+        bytes: body_bytes.clone(),
+    });
     let endpoint = endpoint_with_query(&uri, responses_endpoint.path());
     let is_stream = body
         .get("stream")
@@ -7806,6 +7990,573 @@ mod stack_tests {
             .expect_err("body exceeding limit must be rejected");
         assert!(matches!(err, ProxyError::RequestBodyTooLarge(1024)));
         assert_eq!(err.into_response().status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[tokio::test]
+    async fn large_responses_candidate_input_keeps_small_capacity_and_releases_last_clone() {
+        use axum::body::Body;
+        use tokio::sync::Semaphore;
+        const UNITS: usize = SMALL_INPUT_UNITS + 1;
+        const LIMIT: usize = UNITS * INPUT_UNIT;
+        static SMALL: Semaphore = Semaphore::const_new(1);
+        static BULK: Semaphore = Semaphore::const_new(2 * UNITS);
+        let read = |body| read_candidate_input(body, LIMIT, &SMALL, &BULK);
+        let large = || {
+            Body::from_stream(futures::stream::iter([
+                Ok::<_, std::io::Error>(vec![1; INPUT_UNIT]),
+                Ok(vec![2; LIMIT - INPUT_UNIT]),
+            ]))
+        };
+        let first = read(large()).await.unwrap();
+        let second = read(large()).await.unwrap();
+        assert_eq!(first.len(), LIMIT);
+        assert_eq!(first[INPUT_UNIT], 2);
+        assert_eq!(BULK.available_permits(), 0);
+        let busy = read(large()).await.unwrap_err();
+        assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(busy.headers()[http::header::RETRY_AFTER], "1");
+        let tiny = read(Body::from("tiny")).await.unwrap();
+        assert_eq!(&tiny[..], b"tiny");
+        let clone = first.clone();
+        drop(first);
+        assert_eq!(BULK.available_permits(), 0);
+        drop((clone, second, tiny));
+        assert_eq!(BULK.available_permits(), 2 * UNITS);
+        assert_eq!(SMALL.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn large_responses_candidate_input_refunds_cancelled_and_oversize_streams() {
+        use axum::body::Body;
+        use tokio::sync::Semaphore;
+        static SMALL: Semaphore = Semaphore::const_new(1);
+        static BULK: Semaphore = Semaphore::const_new(0);
+        let first = || futures::stream::iter([Ok::<_, std::io::Error>(Bytes::from_static(b"123"))]);
+        let stalled = Body::from_stream(first().chain(futures::stream::pending()));
+        let mut read = Box::pin(read_candidate_input(stalled, 3, &SMALL, &BULK));
+        assert!(futures::poll!(&mut read).is_pending());
+        assert_eq!(SMALL.available_permits(), 0);
+        drop(read);
+        assert_eq!(SMALL.available_permits(), 1);
+        let body = Body::from_stream(first().chain(first()));
+        let err = read_candidate_input(body, 3, &SMALL, &BULK)
+            .await
+            .unwrap_err();
+        assert_eq!(err.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(SMALL.available_permits(), 1);
+    }
+
+    const PREFIX: &[u8] = br#"{ "model":"gpt-5.4", "stream":false,"store":false,
+          "instructions":"test","prompt_cache_key":"synthetic",
+          "client_metadata":{"x-codex-window-id":"synthetic:0","turn_id":"turn-test","originator":"codex_exec",
+          "root_turn_id":"turn-test","session_id":"synthetic","x-codex-installation-id":"install-test","thread_id":"synthetic",
+          "x-codex-turn-metadata":"{\"installation_id\":\"install-test\",\"session_id\":\"synthetic\",\"thread_id\":\"synthetic\",\"agent_name\":\"test\",\"turn_id\":\"turn-test\",\"window_id\":\"synthetic:0\",\"window_number\":0,\"context_window_id\":\"context-test\",\"request_kind\":\"turn\",\"history_initialization\":\"new\",\"root_turn_id\":\"turn-test\",\"thread_source\":\"user\",\"turn_trigger\":\"exec\",\"sandbox\":\"seccomp\",\"sandbox_mode\":\"read-only\",\"auto_review_enabled\":false,\"node_repl_auto_review_required\":true,\"node_repl_disabled\":false,\"turn_started_at_unix_ms\":1234567890000,\"analytics_enabled\":true,\"model\":\"gpt-5.4\",\"reasoning_effort\":\"high\"}"},
+          "tools":[{"type":"function","name":"lookup","parameters":{"type":"object","properties":{}}}],
+          "reasoning":{"effort":"high"},"include":["reasoning.encrypted_content"],
+          "input":[{"role":"developer","content":"test"},{"role":"user","content":"lookup"},
+          {"type":"function_call","name":"lookup","call_id":"c1","arguments":"{}"},
+          {"type":"function_call_output","call_id":"c1","output":""#;
+    const SUFFIX: &[u8] = br#""},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok","annotations":[]}]},{"role":"user","content":"again"}] }
+"#;
+    fn large_loopback_provider(addr: String) -> crate::provider::Provider {
+        crate::provider::Provider::with_id(
+            "large-test".into(),
+            "Loopback".into(),
+            json!({
+                "auth": {"OPENAI_API_KEY":"mock-only"},
+                "config": format!("model_provider = \"custom\"\nmodel = \"gpt-5.4\"\n[model_providers.custom]\nname = \"custom\"\nbase_url = \"http://{addr}\"\nwire_api = \"responses\"\n")
+            }),
+            None,
+        )
+    }
+
+    fn large_tool_history(block: &[u8]) -> Bytes {
+        large_history_with_prefix(PREFIX, block)
+    }
+
+    fn large_history_with_prefix(prefix: &[u8], block: &[u8]) -> Bytes {
+        use std::io::Write;
+        assert_eq!(block.len(), 1024 * 1024);
+        let mut enc = zstd::stream::Encoder::new(Vec::new(), 1).unwrap();
+        enc.window_log(23).unwrap(); // exactly 8 MiB, unknown content size
+        enc.write_all(prefix).unwrap();
+        for _ in 0..200 {
+            enc.write_all(block).unwrap();
+        }
+        enc.write_all(SUFFIX).unwrap();
+        Bytes::from(enc.finish().unwrap())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Node 24 and DUAL_WIRE_RECEIVER pointing to dual-wire-receiver.mjs; run serially"]
+    async fn large_responses_node_dual_wire() {
+        use sha2::{Digest, Sha256};
+        use std::io::{BufRead, BufReader};
+        use std::process::{Child, Command, Stdio};
+
+        // EOF lets the receiver finish pending work and clean its spool even on panic.
+        struct Receiver(Child);
+        impl Drop for Receiver {
+            fn drop(&mut self) {
+                drop(self.0.stdin.take());
+                let _ = self.0.wait();
+            }
+        }
+        let fixture = std::path::PathBuf::from(std::env::var_os("DUAL_WIRE_RECEIVER").unwrap());
+        assert!(fixture.is_absolute() && fixture.is_file());
+        let block = vec![b'x'; 1024 * 1024];
+        let prefix = std::str::from_utf8(PREFIX).unwrap().replacen(
+            r#""tools":["#,
+            r#""tools":[{"type":"function","name":"list_keys","parameters":{"type":"object","properties":{}}},"#,
+            1,
+        );
+        let prefix = prefix.replacen(
+            r#"{"role":"user","content":"lookup"}"#,
+            r#"{"role":"user","content":"list keys"},
+          {"type":"function_call","name":"list_keys","call_id":"c0","arguments":"{}"},
+          {"type":"function_call_output","call_id":"c0","output":"key-a"},
+          {"role":"assistant","content":"key-a"},{"role":"user","content":"lookup"}"#,
+            1,
+        );
+        assert!(prefix.contains(r#""call_id":"c0""#));
+        let compressed = large_history_with_prefix(prefix.as_bytes(), &block);
+        assert_eq!(&compressed[4..6], &[0, 0x68]);
+        let mut wide = compressed.to_vec();
+        wide[5] = 0x70;
+        let decoded = prefix.len() + 200 * block.len() + SUFFIX.len();
+        assert!(decoded > MAX_REQUEST_BODY_BYTES);
+        let start = prefix.find(r#""input":["#).unwrap() + r#""input":"#.len();
+        let end = SUFFIX.iter().rposition(|&b| b == b']').unwrap() + 1;
+        let mut hash = Sha256::new();
+        hash.update(&prefix.as_bytes()[start..]);
+        for _ in 0..200 {
+            hash.update(&block);
+        }
+        hash.update(&SUFFIX[..end]);
+        let expected = format!("{:x}", hash.finalize());
+
+        let mut node = Command::new("node");
+        node.env_clear();
+        // Node 24 needs SystemRoot to initialize its Windows RNG.
+        #[cfg(windows)]
+        node.env("SystemRoot", std::env::var_os("SystemRoot").unwrap());
+        let mut child = Receiver(
+            node.arg(fixture)
+                .arg("--serve")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let mut lines = BufReader::new(child.0.stdout.take().unwrap()).lines();
+        let mut next = || {
+            let line = lines.next().expect("fixture closed").unwrap();
+            eprintln!("{line}");
+            serde_json::from_str::<Value>(&line).unwrap()
+        };
+        let ready = next();
+        assert_eq!(ready["event"], "ready");
+        let port = u16::try_from(ready["port"].as_u64().unwrap()).unwrap();
+        assert_ne!(port, 0);
+        let state = proxy_state();
+        let mut provider = large_loopback_provider(format!("127.0.0.1:{port}"));
+        for (number, accept, bytes, encoding) in [
+            (1, true, compressed.clone(), "zstd"),
+            (2, false, compressed.clone(), "identity"),
+            (3, true, Bytes::from(wide), "identity"),
+        ] {
+            provider.meta = Some(
+                serde_json::from_value(
+                    json!({"allowLargeCodexResponses":true,"acceptZstdCodexResponses":accept}),
+                )
+                .unwrap(),
+            );
+            state.db.save_provider(&AppType::Codex, &provider).unwrap();
+            state
+                .db
+                .set_current_provider(&AppType::Codex, &provider.id)
+                .unwrap();
+            eprintln!(
+                "case {number}: accept={accept}, descriptor={:#x}, decoded={decoded}",
+                bytes[5]
+            );
+            let req = http::Request::post("/v1/responses")
+                .header("content-encoding", "zstd")
+                .header("content-type", "application/json")
+                .header("content-length", bytes.len())
+                .body(axum::body::Body::from(bytes))
+                .unwrap();
+            let (status, response) = json_of(
+                handle_responses(State(state.clone()), req)
+                    .await
+                    .into_response(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{response}");
+            assert_eq!(response["id"], "resp_fixture");
+            let row = next();
+            assert_eq!(row["event"], "request");
+            assert_eq!(row["request"], number);
+            assert_eq!(row["calls"], 1);
+            assert_eq!(row["status"], 200);
+            assert_eq!(row["encoding"], encoding);
+            let length = if encoding == "zstd" {
+                assert_eq!(
+                    row["wireSha256"],
+                    format!("{:x}", Sha256::digest(&compressed))
+                );
+                compressed.len()
+            } else {
+                decoded
+            };
+            assert_eq!(row["contentLength"], length);
+            assert_eq!(row["wireBytes"], length);
+            assert_eq!(row["chunked"], false);
+            assert_eq!(row["extended"], true);
+            assert_eq!(row["inputBytes"], decoded - start - (SUFFIX.len() - end));
+            assert_eq!(row["inputSha256"], expected);
+            assert_eq!(row["spoolEmpty"], true);
+            drop(crate::proxy::large_responses::occupy_upload_slots());
+        }
+        drop(child.0.stdin.take());
+        assert_eq!(
+            next(),
+            json!({"event":"done","requests":3,"calls":3,"spoolEmpty":true})
+        );
+        assert!(child.0.wait().unwrap().success());
+    }
+
+    #[tokio::test]
+    async fn large_responses_provider_opt_in_streams_exact_decoded_bytes() {
+        use futures::StreamExt;
+        use std::io::Write;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let count = hits.clone();
+        let block = vec![b'x'; 1024 * 1024];
+        let compressed = large_tool_history(&block);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        const LEGACY: &[u8] = br#"{"model":"gpt-5.4","input":"legacy","temperature":0.5}"#;
+        let small_hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let small_count = small_hits.clone();
+        let wire_hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let wire_count = wire_hits.clone();
+        let prefix = std::str::from_utf8(PREFIX).unwrap();
+        let args = json!({"q":"a".repeat(8192)}).to_string();
+        let streaming_prefix = prefix
+            .replace("\"stream\":false", "\"stream\":true")
+            .replace(
+                r#""arguments":"{}""#,
+                &format!(r#""arguments":{}"#, json!(args)),
+            );
+        assert!(streaming_prefix.contains("\"stream\":true") && streaming_prefix.len() > 8192);
+        let streaming = large_history_with_prefix(streaming_prefix.as_bytes(), &block);
+        let golden = streaming.clone();
+        let original = compressed.clone();
+        assert_eq!(&original[4..6], &[0, 0x68]);
+        let (record, received) = std::sync::mpsc::channel();
+        let app = axum::Router::new().fallback(move |req: axum::extract::Request| {
+            record.send((
+                req.headers().get("content-encoding").cloned(),
+                req.headers()["content-length"].clone(),
+            )).unwrap();
+            let original = original.clone();
+            let encoded = req.headers().contains_key("content-encoding");
+            let small = !encoded && req.headers().get("content-length").and_then(|h| h.to_str().ok()).and_then(|s| s.parse::<usize>().ok()).is_some_and(|n| n < 4096);
+            let attempt = if encoded { wire_count.fetch_add(1, Ordering::SeqCst) } else if small { small_count.fetch_add(1, Ordering::SeqCst) } else { count.fetch_add(1, Ordering::SeqCst) };
+            let original = if encoded && attempt == 2 { golden.clone() } else { original.clone() };
+            async move {
+                assert!(!req.headers().contains_key("transfer-encoding"));
+                assert_eq!(req.headers().get_all("content-length").iter().count(), 1);
+                if encoded {
+                    assert_eq!(req.method(), http::Method::POST);
+                    assert!(req.uri().path().ends_with("/responses"));
+                    assert_eq!(req.headers()["authorization"], "Bearer mock-only");
+                    assert_eq!(req.headers().get_all("content-encoding").iter().count(), 1);
+                    assert_eq!(req.headers()["content-encoding"], "zstd");
+                    assert_eq!(req.headers()["content-length"], original.len().to_string());
+                    let raw = axum::body::to_bytes(req.into_body(), original.len()).await.unwrap();
+                    assert_eq!(raw, original);
+                    if attempt == 2 {
+                        return ([("content-type", "text/event-stream")], "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_golden\",\"status\":\"completed\",\"output\":[]}}\n\n").into_response();
+                    }
+                    if attempt != 0 {
+                        return (StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported zstd").into_response();
+                    }
+                    return Json(json!({"id":"resp_wire", "object":"response", "model":"gpt-5.4", "status":"completed", "output":[]})).into_response();
+                }
+                if small {
+                    assert!(!req.headers().contains_key("content-encoding"));
+                    let raw = axum::body::to_bytes(req.into_body(), 4096).await.unwrap();
+                    assert_eq!(serde_json::from_slice::<Value>(&raw).unwrap(), serde_json::from_slice::<Value>(LEGACY).unwrap());
+                    return Json(json!({"id":"resp_small", "object":"response", "model":"gpt-5.4", "status":"completed", "output":[]})).into_response();
+                }
+            assert_eq!(req.method(), http::Method::POST);
+            assert!(req.uri().path().ends_with("/responses"));
+            assert!(!req.headers().contains_key("content-encoding"));
+            assert_eq!(req.headers()["authorization"], "Bearer mock-only");
+            let expected = PREFIX.len() + MAX_REQUEST_BODY_BYTES + SUFFIX.len();
+            assert_eq!(req.headers()["content-length"], expected.to_string());
+            let mut stream = req.into_body().into_data_stream();
+            let mut pos = 0;
+            while let Some(chunk) = stream.next().await {
+                for &byte in &chunk.unwrap() {
+                    let want = if pos < PREFIX.len() {
+                        PREFIX[pos]
+                    } else if pos < expected - SUFFIX.len() {
+                        b'x'
+                    } else {
+                        SUFFIX[pos - (expected - SUFFIX.len())]
+                    };
+                    assert_eq!(byte, want);
+                    pos += 1;
+                }
+            }
+            assert_eq!(pos, expected);
+            Json(json!({"id":"resp_mock", "object":"response", "model":"gpt-5.4", "status":"completed", "output":[]})).into_response()
+            }
+        });
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let state = proxy_state();
+        let mut provider = large_loopback_provider(addr.to_string());
+        let req = || {
+            http::Request::post("/v1/responses")
+                .header("content-encoding", "zstd")
+                .header("content-type", "application/json")
+                .header("content-length", compressed.len())
+                .header("x-allow-large-codex-responses", "true")
+                .header("x-accept-zstd-codex-responses", "true")
+                .body(axum::body::Body::from(compressed.clone()))
+                .unwrap()
+        };
+        for (enabled, privacy, chat, wire) in [
+            (false, false, false, false),
+            (false, false, false, true),
+            (true, true, false, false),
+            (true, false, true, false),
+            (true, true, false, true),
+            (true, false, true, true),
+            (true, false, false, false),
+        ] {
+            provider.meta = (enabled || wire).then(|| {
+                let mut meta = json!({"allowLargeCodexResponses":enabled});
+                if wire {
+                    meta["acceptZstdCodexResponses"] = json!(true);
+                }
+                if chat {
+                    meta["apiFormat"] = json!("openai_chat");
+                }
+                serde_json::from_value(meta).unwrap()
+            });
+            assert_eq!(
+                crate::proxy::providers::should_convert_codex_responses_to_chat(
+                    &provider,
+                    "/responses"
+                ),
+                chat
+            );
+            let mut filter = state.db.get_privacy_filter_config().unwrap();
+            filter.enabled = privacy;
+            state.db.set_privacy_filter_config(&filter).unwrap();
+            state.db.save_provider(&AppType::Codex, &provider).unwrap();
+            state
+                .db
+                .set_current_provider(&AppType::Codex, &provider.id)
+                .unwrap();
+            let result = handle_responses(State(state.clone()), req())
+                .await
+                .into_response();
+            let expected = if enabled && !privacy && !chat {
+                StatusCode::OK
+            } else {
+                StatusCode::PAYLOAD_TOO_LARGE
+            };
+            let status = result.status();
+            let response = axum::body::to_bytes(result.into_body(), 4096)
+                .await
+                .unwrap();
+            assert_eq!(
+                status, expected,
+                "enabled={enabled}, privacy={privacy}, chat={chat}: {response:?}"
+            );
+            if expected == StatusCode::PAYLOAD_TOO_LARGE {
+                assert!(
+                    String::from_utf8_lossy(&response)
+                        .contains(&MAX_REQUEST_BODY_BYTES.to_string()),
+                    "{response:?}"
+                );
+            }
+            assert_eq!(
+                hits.load(Ordering::SeqCst),
+                usize::from(expected == StatusCode::OK)
+            );
+        }
+        let check_send = |case: &str, encoded: bool| {
+            let receipts: Vec<_> = received.try_iter().collect();
+            eprintln!("{case}: count={}, headers={receipts:?}", receipts.len());
+            assert_eq!(receipts.len(), 1);
+            let (encoding, length) = &receipts[0];
+            if encoded {
+                assert_eq!(encoding.as_ref().unwrap(), "zstd");
+                assert_eq!(length, &compressed.len().to_string());
+            } else {
+                assert!(encoding.is_none());
+                let decoded = PREFIX.len() + MAX_REQUEST_BODY_BYTES + SUFFIX.len();
+                assert_eq!(length, &decoded.to_string());
+            }
+        };
+        check_send("default 8 MiB", false);
+        assert_eq!(wire_hits.load(Ordering::SeqCst), 0);
+        let meta = provider.meta.as_mut().unwrap();
+        assert_eq!(meta.accept_zstd_codex_responses, None);
+        assert!(serde_json::to_value(&*meta)
+            .unwrap()
+            .get("acceptZstdCodexResponses")
+            .is_none());
+        meta.accept_zstd_codex_responses = Some(true);
+        let saved = serde_json::to_value(&*meta).unwrap();
+        assert_eq!(saved["acceptZstdCodexResponses"], true);
+        provider.meta = Some(serde_json::from_value(saved).unwrap());
+        state.db.save_provider(&AppType::Codex, &provider).unwrap();
+        for (expected, attempts) in [(StatusCode::OK, 1), (StatusCode::UNSUPPORTED_MEDIA_TYPE, 2)] {
+            let result = handle_responses(State(state.clone()), req())
+                .await
+                .into_response();
+            let status = result.status();
+            let response = axum::body::to_bytes(result.into_body(), 4096)
+                .await
+                .unwrap();
+            assert_eq!(status, expected, "{response:?}");
+            check_send(&format!("opt-in 8 MiB {expected}"), true);
+            assert_eq!(wire_hits.load(Ordering::SeqCst), attempts);
+            assert_eq!(hits.load(Ordering::SeqCst), 1);
+            assert_eq!(small_hits.load(Ordering::SeqCst), 0);
+            drop(crate::proxy::large_responses::occupy_upload_slots());
+        }
+        let make_request = |bytes: Vec<u8>| {
+            http::Request::post("/v1/responses")
+                .header("content-encoding", "zstd")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from_stream(futures::stream::iter([
+                    Ok::<_, std::io::Error>(bytes),
+                ])))
+                .unwrap()
+        };
+        {
+            let _full = crate::proxy::large_responses::occupy_upload_slots();
+            for padding in [0, 2 * 1024 * 1024] {
+                let mut enc = zstd::stream::Encoder::new(Vec::new(), 1).unwrap();
+                enc.write_all(LEGACY).unwrap();
+                enc.write_all(&vec![b' '; padding]).unwrap();
+                let bytes = enc.finish().unwrap();
+                assert_eq!(
+                    zstd::zstd_safe::get_frame_content_size(&bytes).unwrap(),
+                    None
+                );
+                let result = handle_responses(State(state.clone()), make_request(bytes))
+                    .await
+                    .into_response();
+                assert_eq!(result.status(), StatusCode::OK);
+            }
+            assert_eq!(small_hits.load(Ordering::SeqCst), 2);
+        }
+        // An argument rewrite must be refused before any upload, not hidden by projection.
+        let duplicate = prefix.replace(
+            r#""arguments":"{}""#,
+            &format!(
+                r#""arguments":"{{\"q\":\"{}\",\"q\":2}}""#,
+                "a".repeat(8192)
+            ),
+        );
+        let special = json!({"thread_id":"synthetic","request_kind":"compaction","compaction":{"trigger":"auto","phase":"pre_turn","reason":"model_downshift"}});
+        let mut padded = special.clone();
+        padded["padding"] = json!("p".repeat(4096));
+        let (before, rest) = prefix.split_once("\"client_metadata\":").unwrap();
+        let (_, after) = rest.split_once("\"tools\":").unwrap();
+        for (candidate, header) in [
+            (duplicate, None),
+            (
+                format!(r#"{before}"client_metadata":{{"originator":7}},"tools":{after}"#),
+                None,
+            ),
+            (
+                format!(
+                    r#"{before}"client_metadata":{{"x-codex-turn-metadata":{}}},"tools":{after}"#,
+                    json!(padded.to_string())
+                ),
+                Some(r#"{"request_kind":"turn"}"#.to_owned()),
+            ),
+            (
+                format!(r#"{before}"tools":{after}"#),
+                Some(special.to_string()),
+            ),
+        ] {
+            assert_ne!(candidate.as_bytes(), PREFIX);
+            let mut request =
+                make_request(large_history_with_prefix(candidate.as_bytes(), &block).to_vec());
+            if let Some(value) = header {
+                request
+                    .headers_mut()
+                    .insert("x-codex-turn-metadata", value.parse().unwrap());
+            }
+            let rejected = handle_responses(State(state.clone()), request)
+                .await
+                .into_response();
+            assert_eq!(rejected.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        // Two concatenated frames exceed the decoded ceiling but fit the input budget.
+        let bytes = [compressed.as_ref(), compressed.as_ref()].concat();
+        let result = handle_responses(State(state.clone()), make_request(bytes))
+            .await
+            .into_response();
+        assert_eq!(result.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let response = axum::body::to_bytes(result.into_body(), 4096)
+            .await
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&response).contains("419430400"),
+            "{response:?}"
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(wire_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(received.try_iter().count(), 2); // legacy requests only
+
+        // Widen only the streaming window descriptor; decoded bytes stay identical.
+        let mut wide = compressed.to_vec();
+        wide[5] = 0x70;
+        let empty8 = [0x28, 0xb5, 0x2f, 0xfd, 0, 0x68, 1, 0, 0];
+        let mixed = [empty8.as_slice(), wide.as_slice()].concat();
+        for (case, bytes) in [("opt-in 16 MiB", wide), ("opt-in 8+16 MiB", mixed)] {
+            let result = handle_responses(State(state.clone()), make_request(bytes))
+                .await
+                .into_response();
+            assert_eq!(result.status(), StatusCode::OK);
+            axum::body::to_bytes(result.into_body(), 4096)
+                .await
+                .unwrap();
+            check_send(case, false);
+            drop(crate::proxy::large_responses::occupy_upload_slots());
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+        assert_eq!(wire_hits.load(Ordering::SeqCst), 2);
+        // The ordinary body turn takes precedence over a conflicting header.
+        let mut request = make_request(streaming.to_vec());
+        request.headers_mut().insert(
+            "x-codex-turn-metadata",
+            special.to_string().parse().unwrap(),
+        );
+        let result = handle_responses(State(state.clone()), request)
+            .await
+            .into_response();
+        assert_eq!(result.status(), StatusCode::OK);
+        let reply = axum::body::to_bytes(result.into_body(), 4096)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&reply).contains("resp_golden"));
+        assert_eq!(wire_hits.load(Ordering::SeqCst), 3);
+        server.abort();
     }
 
     #[test]

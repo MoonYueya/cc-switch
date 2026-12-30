@@ -488,8 +488,13 @@ fn handle_second_instance(app: &tauri::AppHandle, args: Vec<String>) {
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
+#[cfg(all(stream_test, any(debug_assertions, not(windows), dev)))]
+compile_error!("Stream test requires Windows, embedded assets and disabled crate debug assertions");
+
+pub const STREAM_TEST: bool = cfg!(stream_test);
+
 pub fn run() {
-    #[cfg(target_os = "windows")]
+    #[cfg(all(target_os = "windows", not(stream_test)))]
     windows_launch_guard::maybe_relaunch_without_redirection_guard();
 
     // WebKit caches its process-wide renderer settings before creating the first view.
@@ -548,7 +553,7 @@ pub fn run() {
                 && payload.event() == tauri::webview::PageLoadEvent::Finished
                 && payload.url().scheme() != "about"
                 && !startup_page_handled.swap(true, Ordering::Relaxed)
-                && !crate::settings::get_settings().silent_startup
+                && (STREAM_TEST || !crate::settings::get_settings().silent_startup)
             {
                 let window = webview.window();
                 if let Some(main) = webview.app_handle().get_webview_window("main") {
@@ -573,6 +578,7 @@ pub fn run() {
         .plugin(tauri_plugin_deep_link::init())
         // 拦截窗口关闭：根据设置决定是否最小化到托盘
         .on_window_event(|window, event| {
+            if STREAM_TEST { return; }
             // 托盘面板自己处理关闭（只隐藏），不走主窗口的「最小化到托盘 / 退出」
             if window.label() == tray_panel::PANEL_LABEL {
                 return;
@@ -616,6 +622,17 @@ pub fn run() {
         .plugin(window_state.build())
         .setup(|app| {
             let _ = rustls::crypto::ring::default_provider().install_default();
+            // Test builds open only their own DB. Skip normal imports, tray, updates,
+            // client recovery, background sync and proxy startup on every launch.
+            #[cfg(windows)]
+            if STREAM_TEST {
+                set_windows_app_user_model_id(app.handle());
+                usage_events::init(app.handle().clone());
+                let state = AppState::new(Arc::new(crate::database::Database::init()?));
+                state.proxy_service.set_app_handle(app.handle().clone());
+                app.manage(state);
+                return Ok(());
+            }
 
             #[cfg(unix)]
             crate::config::ensure_private_default_app_config_dir(
@@ -1503,7 +1520,10 @@ pub fn run() {
 
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![
+        .invoke_handler({
+            type Request = tauri::ipc::Invoke<tauri::Wry>;
+            fn typed<F: Fn(Request) -> bool>(handler: F) -> F { handler }
+            let dispatch = typed(tauri::generate_handler![
             commands::get_providers,
             commands::get_unreadable_providers,
             commands::get_current_provider,
@@ -1559,6 +1579,10 @@ pub fn run() {
             commands::set_privacy_filter_config,
             commands::get_privacy_filter_builtin_rules,
             commands::preview_privacy_filter,
+            commands::get_system_prompt_config,
+            commands::set_system_prompt_config,
+            commands::get_captured_system_prompts,
+            commands::clear_captured_system_prompts,
             commands::get_log_config,
             commands::set_log_config,
             commands::restart_app,
@@ -1955,13 +1979,49 @@ pub fn run() {
             commands::delete_daily_memory_file,
             commands::search_daily_memory_files,
             commands::open_workspace_directory,
-        ]);
+            ]);
+            move |invoke: Request| {
+                if STREAM_TEST && matches!(invoke.message.command(),
+                    "add_provider" | "update_provider" | "delete_provider" | "get_provider_editor_view"
+                ) && matches!(invoke.message.payload(), tauri::ipc::InvokeBody::Json(body)
+                    if body.get("app").and_then(|app| app.as_str()) == Some("codex")) {
+                    return dispatch(invoke);
+                }
+                // Keep test UI and local rules usable without dispatching client,
+                // network, registry, account or system integration commands.
+                if STREAM_TEST && !matches!(invoke.message.command(),
+                    "get_settings" | "get_init_error" | "get_migration_result"
+                    | "get_skills_migration_result" | "complete_initial_setup"
+                    | "get_providers" | "get_unreadable_providers" | "get_current_provider"
+                    | "peek_pending_deeplink" | "get_custom_icons" | "get_app_mode"
+                    | "get_proxy_status" | "get_proxy_takeover_status" | "get_global_proxy_config"
+                    | "get_proxy_config_for_app" | "get_proxy_stack" | "get_global_proxy_url"
+                    | "get_system_prompt_config" | "set_system_prompt_config"
+                    | "get_captured_system_prompts" | "clear_captured_system_prompts"
+                    | "get_log_config" | "get_rectifier_config" | "get_optimizer_config"
+                    | "get_privacy_filter_config" | "get_privacy_filter_builtin_rules"
+                    | "get_failover_queue" | "get_auto_failover_enabled" | "get_provider_health"
+                    | "get_universal_providers" | "take_startup_attach_failures"
+                    | "take_tray_navigation" | "tray_app_page_seen" | "is_portable_mode"
+                ) {
+                    invoke.resolver.reject("Unavailable in CC Switch Test");
+                    return true;
+                }
+                dispatch(invoke)
+            }
+        });
 
+    let context = tauri::generate_context!();
+    if STREAM_TEST {
+        assert_eq!(context.config().identifier, "com.ccswitch.desktop.streamtest");
+        assert!(context.config().build.dev_url.is_none());
+    }
     let app = builder
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("error while running tauri application");
 
     app.run(|app_handle, event| {
+        if STREAM_TEST { return; }
         // 处理退出请求（所有平台）
         if let RunEvent::ExitRequested { api, code, .. } = &event {
             match classify_exit_request(*code) {

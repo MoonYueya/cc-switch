@@ -158,7 +158,12 @@ export function resolveCopilotReportedPromptLimit(
   return reported ?? current;
 }
 
+export type LargeCodexMode = "off" | "plain" | "zstd";
+
 interface CodexFormFieldsProps {
+  largeCodexMode?: LargeCodexMode;
+  largeCodexPaused?: boolean;
+  onLargeCodexModeChange?: (mode: LargeCodexMode) => void;
   appId?: AppId;
   providerId?: string;
   isCopilotPreset?: boolean;
@@ -516,6 +521,9 @@ export function CodexFormFields({
   onLocalProxyHeadersOverrideChange,
   localProxyBodyOverride,
   onLocalProxyBodyOverrideChange,
+  largeCodexMode = "off",
+  largeCodexPaused = false,
+  onLargeCodexModeChange,
   upstreamStreamMode = "auto",
   onUpstreamStreamModeChange,
   variant = "classic",
@@ -579,6 +587,7 @@ export function CodexFormFields({
   const hasRequestOverrides = Boolean(
     localProxyHeadersOverride.trim() ||
       localProxyBodyOverride.trim() ||
+      largeCodexMode !== "off" ||
       upstreamStreamMode !== "auto",
   );
   const hasAnyAdvancedValue =
@@ -1654,6 +1663,57 @@ export function CodexFormFields({
         })}
       />
       <div className="space-y-3 border-t border-border pt-3">
+        {onLargeCodexModeChange && (
+          <div className="space-y-1.5">
+            {labelWithHelp(
+              t("codexConfig.largeRequests.label", {
+                defaultValue: "大请求转发",
+              }),
+              t("codexConfig.largeRequests.help", {
+                defaultValue:
+                  "仅限原生 Responses 直通。请关闭完整 URL 和请求覆盖，上游流式设为自动。仅在下游支持 zstd 时透传原始压缩请求。",
+              }),
+              "codex-large-requests",
+            )}
+            <Select
+              value={largeCodexMode}
+              onValueChange={(mode) => {
+                if (mode === "off" || mode === "plain" || mode === "zstd") {
+                  onLargeCodexModeChange(mode);
+                }
+              }}
+            >
+              <SelectTrigger id="codex-large-requests" className="w-full">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="off">
+                  {t("codexConfig.largeRequests.off", {
+                    defaultValue: "关闭（默认）",
+                  })}
+                </SelectItem>
+                <SelectItem value="plain">
+                  {t("codexConfig.largeRequests.plain", {
+                    defaultValue: "流式转发明文",
+                  })}
+                </SelectItem>
+                <SelectItem value="zstd">
+                  {t("codexConfig.largeRequests.zstd", {
+                    defaultValue: "透传原始 zstd（需下游支持）",
+                  })}
+                </SelectItem>
+              </SelectContent>
+            </Select>
+            {largeCodexPaused && (
+              <p role="status" className="text-xs text-muted-foreground">
+                {t("codexConfig.largeRequests.paused", {
+                  defaultValue:
+                    "已保留选择，暂不生效。请将上游流式设为“不改”，关闭完整 URL 并清空请求覆盖。",
+                })}
+              </p>
+            )}
+          </div>
+        )}
         {onUpstreamStreamModeChange && (
           <UpstreamStreamModeField
             id="codex-upstream-stream-mode"

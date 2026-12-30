@@ -13,7 +13,7 @@ impl RequestForwarder {
         url: &str,
         target_for_log: &str,
         method: &http::Method,
-        headers: http::HeaderMap,
+        mut headers: http::HeaderMap,
         extensions: &Extensions,
         body_bytes: Vec<u8>,
         request_is_streaming: bool,
@@ -62,6 +62,16 @@ impl RequestForwarder {
             .map(|u| u.starts_with("socks5"))
             .unwrap_or(false);
 
+        let upload = extensions.get::<LargeUpload>();
+        if upload.is_some() && (preserve_exact_header_case || !body_bytes.is_empty()) {
+            return Err(LargeUpload::denied());
+        }
+        if upload.is_some() {
+            headers.remove(http::header::CONTENT_LENGTH);
+            headers.remove(http::header::CONTENT_ENCODING);
+            headers.remove(http::header::TRANSFER_ENCODING);
+            headers.remove(http::header::TRAILER);
+        }
         // 发送请求
         Ok(if is_socks_proxy || !preserve_exact_header_case {
             // 不需要保留原始 header 大小写时优先走 reqwest 连接池（具备 HTTP/2、系统代理探测
@@ -101,7 +111,34 @@ impl RequestForwarder {
                 } else {
                     None
                 };
-                let send = request.body(body.clone()).send();
+                let send = if let Some(upload) = upload {
+                    let source = upload
+                        .source
+                        .lock()
+                        .map_err(|_| LargeUpload::denied())?
+                        .take()
+                        .ok_or_else(LargeUpload::denied)?;
+                    if source.fits_gateway_window && extensions.get::<PreserveLargeZstd>().is_some()
+                    {
+                        let raw = source.into_zstd();
+                        let wire_len = raw.len();
+                        // A reusable Bytes body would allow automatic replay.
+                        let stream =
+                            futures::stream::once(async move { Ok::<_, std::io::Error>(raw) });
+                        request
+                            .header(http::header::CONTENT_ENCODING, "zstd")
+                            .header(http::header::CONTENT_LENGTH, wire_len)
+                            .body(reqwest::Body::wrap_stream(stream))
+                            .send()
+                    } else {
+                        request
+                            .header(http::header::CONTENT_LENGTH, source.decoded_len)
+                            .body(reqwest::Body::wrap_stream(source.into_stream()))
+                            .send()
+                    }
+                } else {
+                    request.body(body.clone()).send()
+                };
                 match send_awaiting_headers(send, header_deadline).await {
                     Ok(response) => break Ok(response),
                     Err(SendError::FirstByteTimeout) => {
@@ -114,7 +151,8 @@ impl RequestForwarder {
                         // 截止时间已过就不再重试，保留原始连接错误
                         let deadline_passed =
                             effective_deadline.is_some_and(|at| at <= tokio::time::Instant::now());
-                        let candidate = if candidate_generation.is_none()
+                        let candidate = if upload.is_none()
+                            && candidate_generation.is_none()
                             && !deadline_passed
                             && is_stale_system_proxy_refusal(&error, url)
                         {

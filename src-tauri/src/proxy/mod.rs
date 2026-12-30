@@ -24,6 +24,7 @@ mod handlers;
 pub mod http_client;
 pub mod hyper_client;
 pub(crate) mod json_canonical;
+pub(crate) mod large_responses;
 pub mod log_codes;
 pub(crate) mod loopback_probe;
 pub mod media_sanitizer;
@@ -38,6 +39,7 @@ pub mod session;
 pub(crate) mod sse;
 pub(crate) mod switch_lock;
 mod system_position_error;
+pub mod system_prompt;
 pub mod thinking_budget_rectifier;
 pub mod thinking_optimizer;
 pub mod thinking_rectifier;
@@ -47,6 +49,7 @@ pub(crate) mod upstream_guard;
 pub(crate) mod upstream_pool;
 pub(crate) mod upstream_stream_mode;
 pub mod usage;
+mod zstd_window;
 
 #[cfg(test)]
 mod tests_issue_7271;

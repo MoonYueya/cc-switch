@@ -1,4 +1,9 @@
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(stream_test)");
+    println!("cargo:rerun-if-env-changed=TAURI_CONFIG");
+    if std::env::var("TAURI_CONFIG").unwrap_or_default().contains("com.ccswitch.desktop.streamtest") {
+        println!("cargo:rustc-cfg=stream_test");
+    }
     tauri_build::build();
 
     // Windows: Embed Common Controls v6 manifest for test binaries
