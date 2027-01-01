@@ -59,6 +59,8 @@ mod omp_config;
 mod openclaw_config;
 mod opencode_config;
 mod panic_hook;
+#[cfg(windows)]
+mod exit_log;
 mod pi_config;
 mod prompt;
 mod prompt_files;
@@ -493,6 +495,11 @@ compile_error!("Stream test requires Windows, embedded assets and disabled crate
 
 pub const STREAM_TEST: bool = cfg!(stream_test);
 
+#[cfg(windows)]
+pub fn dispatch_exit_observer() -> bool {
+    exit_log::dispatched()
+}
+
 pub fn run() {
     #[cfg(all(target_os = "windows", not(stream_test)))]
     windows_launch_guard::maybe_relaunch_without_redirection_guard();
@@ -643,6 +650,8 @@ pub fn run() {
             app_store::refresh_app_config_dir_override(app.handle());
             let app_config_dir = crate::config::get_app_config_dir();
             panic_hook::init_app_config_dir(app_config_dir);
+            #[cfg(windows)]
+            exit_log::start();
 
             // 初始化日志（输出到 <app_config_dir>/logs/cc-switch.log）
             {
@@ -1399,6 +1408,8 @@ pub fn run() {
 
                 // Session log usage sync: 启动时同步一次，之后每 10 分钟兜底一次（防 CLI 清理旧会话
                 // 文件前漏导入）；用量页打开时由前端按所选间隔加扫
+                #[cfg(windows)]
+                exit_log::checkpoints(state.proxy_service.clone());
                 let db_for_session_sync = state.db.clone();
                 tauri::async_runtime::spawn_blocking(grok_desktop_usage::reconcile_logged);
                 tauri::async_runtime::spawn(async move {
@@ -2051,12 +2062,17 @@ pub fn run() {
                 //     与所有 Tauri 应用默认重启路径的行为一致，无需额外等待
                 ExitRequestAction::DeferToTauriRestart => {
                     log::info!("收到重启请求 (code={code:?})，交由 Tauri 默认重启流程 re-exec");
+                    #[cfg(windows)]
+                    exit_log::intent(exit_log::Intent::Restart);
                     RESTART_REQUESTED.store(true, Ordering::SeqCst);
                     return;
                 }
                 // 其它 Some(_)：用户主动调用 app.exit() 退出（如托盘菜单"退出"），
                 // 此时执行清理后退出。
-                ExitRequestAction::CleanupAndExit => {}
+                ExitRequestAction::CleanupAndExit => {
+                    #[cfg(windows)]
+                    exit_log::intent(exit_log::Intent::Quit);
+                }
             }
 
             log::info!("收到用户主动退出请求 (code={code:?})，开始清理...");
@@ -2094,6 +2110,8 @@ pub fn run() {
         // 各插件的 Exit 钩子（保存窗口状态等）在本回调之前已经跑完。
         if matches!(event, RunEvent::Exit) {
             if !RESTART_REQUESTED.load(Ordering::SeqCst) {
+                #[cfg(windows)]
+                exit_log::intent(exit_log::Intent::System);
                 cleanup_before_system_exit(app_handle);
                 if cfg!(target_os = "windows") {
                     remove_tray_icon_before_exit(app_handle);
@@ -2762,6 +2780,8 @@ fn checkpoint_before_restart(app_handle: &tauri::AppHandle) {
 /// `run_item_main_thread` 代理，跨线程安全（见 `remove_tray_icon_before_exit`，
 /// 它只在 Windows 上移除图标）。
 pub fn restart_process(app_handle: &tauri::AppHandle) -> ! {
+    #[cfg(windows)]
+    exit_log::intent(exit_log::Intent::Restart);
     checkpoint_before_restart(app_handle);
     remove_tray_icon_before_exit(app_handle);
     destroy_single_instance_lock(app_handle);

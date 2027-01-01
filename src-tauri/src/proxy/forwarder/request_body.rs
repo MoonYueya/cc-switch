@@ -87,6 +87,141 @@ impl<'a> RetryBody<'a> {
     }
 }
 
+/// The argument proof belongs to the validated payload, not its size. It is
+/// invalid after a text policy has had the opportunity to change arguments.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ArgumentKeys {
+    Unchecked,
+    StrictlyUnique,
+}
+
+impl ArgumentKeys {
+    pub(super) fn for_request(extensions: &Extensions, text_policy_active: bool) -> Self {
+        // Both markers are internal products of check_upload -> check_arguments
+        // -> bounded_json (recursive Strict). Neither the method, byte count,
+        // nor a client's headers can establish this fact.
+        match (extensions.get::<LargeUpload>(), extensions.get::<ProcessedLarge>()) {
+            (Some(_), None) | (None, Some(_)) if !text_policy_active => Self::StrictlyUnique,
+            _ => Self::Unchecked,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum NativeRule {
+    OfficialState,
+    Compaction,
+    ReasoningIds,
+    KimiHistory,
+    OutputGrouping,
+    ArgumentKeys,
+    ProviderCompatibility,
+    PrivateFields,
+    EmptyChoice,
+}
+
+pub(super) struct NativeRules<'a> {
+    pub provider: &'a Provider,
+    pub base_url: &'a str,
+    pub codex: bool,
+    pub official: bool,
+    pub compatibility: bool,
+    pub keep_resolved_model: bool,
+    pub strip_private: bool,
+    pub responses_endpoint: bool,
+}
+
+pub(super) enum NativeResult {
+    NeedsOriginal,
+    Ready { privacy_dirty: bool },
+}
+
+impl NativeRules<'_> {
+    /// This is the only ordering and activation list for native replay. A new
+    /// rule requires original text unless explicitly audited below. Only pure
+    /// structural operations may run speculatively; stop at the first edit,
+    /// even if two different strings happen to have identical stand-ins.
+    pub(super) fn apply(
+        &self,
+        body: &mut Value,
+        projected: bool,
+        arguments: ArgumentKeys,
+    ) -> Result<NativeResult, ProxyError> {
+        use crate::proxy::providers::{self, codex_compaction as compaction};
+        use NativeRule as Rule;
+        let third_party = self.codex && !self.official;
+        let mut privacy_dirty = false;
+        let rules = [
+            (self.codex && self.official, Rule::OfficialState),
+            (third_party, Rule::Compaction),
+            (third_party, Rule::ReasoningIds),
+            (
+                third_party && providers::transform_codex_responses_kimi_history::upstream_rejects_messages_inside_tool_calls(self.base_url),
+                Rule::KimiHistory,
+            ),
+            (third_party, Rule::OutputGrouping),
+            (third_party && arguments == ArgumentKeys::Unchecked, Rule::ArgumentKeys),
+            (self.compatibility, Rule::ProviderCompatibility),
+            (self.strip_private, Rule::PrivateFields),
+            (self.strip_private && self.responses_endpoint, Rule::EmptyChoice),
+        ];
+        for (enabled, rule) in rules {
+            if !enabled {
+                continue;
+            }
+            if projected && !rule.projection_sufficient(self.provider, body) {
+                return Ok(NativeResult::NeedsOriginal);
+            }
+            let changed = match rule {
+                Rule::OfficialState => compaction::scrub_ccswitch_state_for_official(body),
+                Rule::Compaction => compaction::prepare_native_third_party_request(body),
+                Rule::ReasoningIds => compaction::strip_converted_reasoning_ids(body) != 0,
+                Rule::KimiHistory => providers::transform_codex_responses_kimi_history::repair_tool_history(body),
+                Rule::OutputGrouping => providers::transform_codex_responses_reorder::normalize_tool_output_grouping(body),
+                Rule::ArgumentKeys => providers::codex_responses_arguments::dedupe_duplicate_argument_keys(body) != 0,
+                Rule::ProviderCompatibility => apply_native_responses_request_compat(
+                    self.provider, body, self.keep_resolved_model,
+                )?,
+                Rule::PrivateFields => providers::strip_codex_openai_only_request_fields(body),
+                Rule::EmptyChoice => compaction::drop_auto_tool_choice_without_tools(body),
+            };
+            if changed {
+                if projected {
+                    return Ok(NativeResult::NeedsOriginal);
+                }
+                log::debug!("[Codex] Applied {rule:?} to native request (provider={})", self.provider.id);
+                privacy_dirty |= !matches!(rule, Rule::ReasoningIds | Rule::KimiHistory
+                    | Rule::OutputGrouping | Rule::PrivateFields | Rule::EmptyChoice);
+            }
+        }
+        Ok(NativeResult::Ready { privacy_dirty })
+    }
+}
+
+impl NativeRule {
+    fn projection_sufficient(self, provider: &Provider, body: &Value) -> bool {
+        use crate::proxy::providers;
+        match self {
+            // Projection retains item types, encrypted envelopes, IDs, roles,
+            // tool declarations and control keys. None consult free text.
+            Self::Compaction | Self::ReasoningIds | Self::OutputGrouping
+            | Self::PrivateFields | Self::EmptyChoice => true,
+            Self::ProviderCompatibility => {
+                // Orphan receipts can turn output into text. Namespaces and xAI
+                // operate on open-ended schemas/history, not just discriminators.
+                let model = body["model"].as_str();
+                !providers::provider_needs_responses_namespace_flatten(provider, model)
+                    && !providers::provider_needs_xai_responses_sanitize(provider, model)
+                    && !body["input"].as_array().is_some_and(|items| items.iter().any(|item| {
+                        item["type"] == "function_call_output"
+                            && item["call_id"].as_str().is_none_or(|id| id.trim().is_empty())
+                    }))
+            }
+            _ => false,
+        }
+    }
+}
+
 /// Shared request pipeline after native Responses transport selection.
 /// Normalize standalone receipts for third parties before the strict-Grok gate.
 pub(super) fn apply_native_responses_request_compat(

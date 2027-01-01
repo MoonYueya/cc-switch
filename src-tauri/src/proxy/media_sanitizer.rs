@@ -13,6 +13,12 @@ use serde_json::{json, Value};
 pub const UNSUPPORTED_IMAGE_MARKER: &str = "[Unsupported Image]";
 const UNSUPPORTED_MEDIA_MARKER: &str = "[Unsupported Media]";
 
+/// Tool results use the image policy, not the stricter text-only check for files/audio.
+pub(super) fn model_rejects_images(provider: &Provider, model: &str, allow_heuristic: bool) -> bool {
+    image_input_capability_from_settings(&provider.settings_config, model, allow_heuristic)
+        == ImageInputCapability::Unsupported
+}
+
 /// Replace image blocks before sending when the routed model is text-only.
 ///
 /// Two paths, both reached only when the caller's media-fallback switch is on:
@@ -45,9 +51,7 @@ pub fn replace_images_for_text_only_model(
         .map(str::trim)
         .unwrap_or("");
 
-    let replace_images = has_images
-        && image_input_capability_from_settings(&provider.settings_config, model, allow_heuristic)
-            == ImageInputCapability::Unsupported;
+    let replace_images = has_images && model_rejects_images(provider, model, allow_heuristic);
     let strip_non_image_media = has_non_image_media
         && is_text_only_model_from_settings(&provider.settings_config, model, allow_heuristic);
     if !replace_images && !strip_non_image_media {

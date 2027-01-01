@@ -41,44 +41,88 @@ pub(crate) struct NamespacedName {
     pub name: String,
 }
 
-/// Build the flat-name → `{namespace, name}` restore map from a Codex Responses
-/// request body. Used by the response handler to invert the request-side
-/// flatten; derives names exactly as [`flatten_request_namespaces`] does.
-pub(crate) fn namespace_restore_map(request_body: &Value) -> HashMap<String, NamespacedName> {
-    let mut map = HashMap::new();
-    let Some(tools) = request_body.get("tools").and_then(Value::as_array) else {
-        return map;
-    };
-    for tool in tools {
-        if tool.get("type").and_then(Value::as_str) != Some("namespace") {
-            continue;
-        }
-        let Some(namespace) = tool.get("name").and_then(Value::as_str) else {
-            continue;
-        };
-        let namespace = namespace.trim();
-        if namespace.is_empty() {
-            continue;
-        }
-        for child in namespace_children(tool) {
-            if child.get("type").and_then(Value::as_str) != Some("function") {
+// Logical expanded identity bytes, not wire bytes. Charge even duplicate children
+// before formatting/hashing, and allow for a flat key and per-entry bookkeeping.
+pub(super) const NAMESPACE_BUDGET: usize = 4 * 1024 * 1024;
+
+pub(super) fn charge_namespace(
+    remaining: &mut usize,
+    namespace_len: usize,
+    name_len: usize,
+) -> Result<(), ProxyError> {
+    *remaining = namespace_len
+        .checked_add(name_len)
+        // A single flat key may recur many times in a response.
+        .filter(|&len| len <= 4096)
+        .and_then(|len| len.checked_add(128))
+        .and_then(|cost| remaining.checked_sub(cost))
+        .ok_or_else(|| ProxyError::TransformError("namespace expansion limit exceeded".into()))?;
+    Ok(())
+}
+
+// Routing can change during forwarding. Retain only grouped names, not schemas,
+// and defer hashing and the reverse index until we know the winning route.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct NamespaceDeclarations(Vec<(String, Vec<String>)>);
+
+impl NamespaceDeclarations {
+    pub(crate) fn capture(body: &Value) -> Result<Self, ProxyError> {
+        Self::with_budget(body, NAMESPACE_BUDGET)
+    }
+
+    fn with_budget(body: &Value, mut remaining: usize) -> Result<Self, ProxyError> {
+        let mut groups = Vec::new();
+        for tool in body.get("tools").and_then(Value::as_array).into_iter().flatten() {
+            if tool.get("type").and_then(Value::as_str) != Some("namespace") {
                 continue;
             }
-            let Some(name) = child.get("name").and_then(Value::as_str) else {
+            let Some(namespace) = tool_name(tool) else {
                 continue;
             };
-            let name = name.trim();
-            if name.is_empty() {
-                continue;
+            let mut names = Vec::new();
+            for child in namespace_children(tool) {
+                if let Some(name) = function_name(child) {
+                    charge_namespace(&mut remaining, namespace.len(), name.len())?;
+                    names.push(name.to_owned());
+                }
             }
-            let flat = flatten_namespace_tool_name(namespace, name);
-            map.entry(flat).or_insert_with(|| NamespacedName {
-                namespace: namespace.to_string(),
-                name: name.to_string(),
-            });
+            if !names.is_empty() {
+                groups.push((namespace.to_owned(), names));
+            }
         }
+        Ok(Self(groups))
     }
-    map
+
+    pub(crate) fn into_restore_map(self) -> Result<HashMap<String, NamespacedName>, ProxyError> {
+        let mut owners: HashMap<String, NamespacedName> = HashMap::new();
+        for (namespace, names) in self.0 {
+            for name in names {
+                let flat = flatten_namespace_tool_name(&namespace, &name);
+                if let Some(prev) = owners.get(&flat) {
+                    if prev.namespace != namespace || prev.name != name {
+                        return Err(ProxyError::TransformError(format!(
+                            "namespace tools both flatten to {flat:?}; rename one of them"
+                        )));
+                    }
+                } else {
+                    owners.insert(flat, NamespacedName { namespace: namespace.clone(), name });
+                }
+            }
+        }
+        Ok(owners)
+    }
+}
+
+fn tool_name(tool: &Value) -> Option<&str> {
+    tool.get("name")?.as_str().map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn function_name(child: &Value) -> Option<&str> {
+    if child.get("type").and_then(Value::as_str) == Some("function") {
+        tool_name(child)
+    } else {
+        None
+    }
 }
 
 /// Flatten Codex `namespace` tool declarations in a native Responses request
@@ -90,6 +134,10 @@ pub(crate) fn namespace_restore_map(request_body: &Value) -> HashMap<String, Nam
 /// collapse to the same flat name — the upstream could not disambiguate them,
 /// so failing loudly beats silently dropping a tool (matches sub2api).
 pub(crate) fn flatten_request_namespaces(body: &mut Value) -> Result<bool, ProxyError> {
+    flatten_with_budget(body, NAMESPACE_BUDGET)
+}
+
+fn flatten_with_budget(body: &mut Value, budget: usize) -> Result<bool, ProxyError> {
     let Some(tools) = body.get("tools").and_then(Value::as_array) else {
         return Ok(false);
     };
@@ -100,74 +148,27 @@ pub(crate) fn flatten_request_namespaces(body: &mut Value) -> Result<bool, Proxy
         return Ok(false);
     }
 
-    // Names already occupied by top-level function/custom tools; a namespace
-    // child flattening onto one of these is an unrecoverable collision.
-    let mut top_level = std::collections::HashSet::new();
+    // Validate all names before touching the body, including on retries.
+    let owners = NamespaceDeclarations::with_budget(body, budget)?.into_restore_map()?;
     for tool in tools {
-        let typ = tool.get("type").and_then(Value::as_str).unwrap_or("");
-        if typ == "function" || typ == "custom" {
-            if let Some(name) = tool.get("name").and_then(Value::as_str) {
-                let name = name.trim();
-                if !name.is_empty() {
-                    top_level.insert(name.to_string());
-                }
-            }
-        }
-    }
-
-    // Validate flat-name uniqueness before mutating anything.
-    let mut owners: HashMap<String, NamespacedName> = HashMap::new();
-    for tool in tools {
-        if tool.get("type").and_then(Value::as_str) != Some("namespace") {
-            continue;
-        }
-        let Some(namespace) = tool.get("name").and_then(Value::as_str).map(str::trim) else {
-            continue;
-        };
-        if namespace.is_empty() {
-            continue;
-        }
-        for child in namespace_children(tool) {
-            if child.get("type").and_then(Value::as_str) != Some("function") {
-                continue;
-            }
-            let Some(name) = child.get("name").and_then(Value::as_str).map(str::trim) else {
-                continue;
-            };
-            if name.is_empty() {
-                continue;
-            }
-            let flat = flatten_namespace_tool_name(namespace, name);
-            if top_level.contains(&flat) {
+        if matches!(tool.get("type").and_then(Value::as_str), Some("function" | "custom")) {
+            if let Some(flat) = tool_name(tool).filter(|name| owners.contains_key(*name)) {
                 return Err(ProxyError::TransformError(format!(
-                    "namespace tool {namespace:?}/{name:?} flattens to {flat:?} which \
-                     collides with a top-level tool of the same name; rename one of them"
+                    "namespace tool collides with a top-level tool {flat:?}; rename one of them"
                 )));
             }
-            let entry = NamespacedName {
-                namespace: namespace.to_string(),
-                name: name.to_string(),
-            };
-            if let Some(prev) = owners.get(&flat) {
-                if *prev != entry {
-                    return Err(ProxyError::TransformError(format!(
-                        "namespace tools {:?}/{:?} and {namespace:?}/{name:?} both flatten to \
-                         {flat:?}; rename one of them",
-                        prev.namespace, prev.name
-                    )));
-                }
-            } else {
-                owners.insert(flat, entry);
-            }
         }
     }
 
-    // Rebuild the tools array with namespace children lifted to top level.
-    let tools = body
-        .get("tools")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+    // Reuse the validated key for every replay, without concatenating or
+    // hashing a potentially long namespace again for each function call.
+    let flat_names: FlatNames<'_> = owners
+        .iter()
+        .map(|(flat, entry)| ((entry.namespace.as_str(), entry.name.as_str()), flat.as_str()))
+        .collect();
+    let Value::Array(tools) = body["tools"].take() else {
+        unreachable!("checked tools array above")
+    };
     let mut flattened: Vec<Value> = Vec::with_capacity(tools.len());
     let mut seen_flat = std::collections::HashSet::new();
     for tool in tools {
@@ -175,21 +176,15 @@ pub(crate) fn flatten_request_namespaces(body: &mut Value) -> Result<bool, Proxy
             flattened.push(tool);
             continue;
         }
-        let Some(namespace) = tool.get("name").and_then(Value::as_str).map(str::trim) else {
+        let Some(namespace) = tool_name(&tool) else {
             continue;
         };
         for child in namespace_children(&tool) {
-            if child.get("type").and_then(Value::as_str) != Some("function") {
-                continue;
-            }
-            let Some(name) = child.get("name").and_then(Value::as_str).map(str::trim) else {
+            let Some(name) = function_name(child) else {
                 continue;
             };
-            if name.is_empty() {
-                continue;
-            }
-            let flat = flatten_namespace_tool_name(namespace, name);
-            if !seen_flat.insert(flat.clone()) {
+            let flat = flat_names[&(namespace, name)];
+            if !seen_flat.insert(flat.to_owned()) {
                 continue;
             }
             let mut lifted = child.clone();
@@ -199,11 +194,11 @@ pub(crate) fn flatten_request_namespaces(body: &mut Value) -> Result<bool, Proxy
             flattened.push(lifted);
         }
     }
-    body["tools"] = json!(flattened);
+    body["tools"] = Value::Array(flattened);
 
     // Rewrite namespace-qualified function_call items in the replayed history.
     if let Some(input) = body.get_mut("input") {
-        rewrite_namespace_qualified_calls(input, &owners);
+        rewrite_namespace_qualified_calls(input, &flat_names);
     }
 
     // A namespace-typed tool_choice cannot survive flattening: degrade to auto.
@@ -211,7 +206,7 @@ pub(crate) fn flatten_request_namespaces(body: &mut Value) -> Result<bool, Proxy
         if choice.get("type").and_then(Value::as_str) == Some("namespace") {
             *choice = json!("auto");
         } else {
-            rewrite_namespace_qualified_call(choice, &owners);
+            rewrite_namespace_qualified_call(choice, &flat_names);
         }
     }
 
@@ -243,15 +238,17 @@ pub(crate) fn restore_sse_event_namespaces(
     restore_value(event, map)
 }
 
-fn namespace_children(tool: &Value) -> Vec<Value> {
+fn namespace_children(tool: &Value) -> &[Value] {
     tool.get("tools")
         .or_else(|| tool.get("children"))
         .and_then(Value::as_array)
-        .cloned()
+        .map(Vec::as_slice)
         .unwrap_or_default()
 }
 
-fn rewrite_namespace_qualified_calls(value: &mut Value, owners: &HashMap<String, NamespacedName>) {
+type FlatNames<'a> = HashMap<(&'a str, &'a str), &'a str>;
+
+fn rewrite_namespace_qualified_calls(value: &mut Value, owners: &FlatNames<'_>) {
     match value {
         Value::Array(items) => {
             for item in items {
@@ -271,37 +268,22 @@ fn rewrite_namespace_qualified_calls(value: &mut Value, owners: &HashMap<String,
     }
 }
 
-fn rewrite_namespace_qualified_call(
-    item: &mut Value,
-    owners: &HashMap<String, NamespacedName>,
-) -> bool {
-    let Some(obj) = item.as_object_mut() else {
+fn rewrite_namespace_qualified_call(item: &mut Value, owners: &FlatNames<'_>) -> bool {
+    let Some(namespace) = item.get("namespace").and_then(Value::as_str).map(str::trim) else {
         return false;
     };
-    let namespace = obj
-        .get("namespace")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or("")
-        .to_string();
-    let name = obj
-        .get("name")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or("")
-        .to_string();
-    if namespace.is_empty() || name.is_empty() {
+    let Some(name) = tool_name(item) else {
         return false;
+    };
+    let Some(flat) = owners.get(&(namespace, name)) else {
+        return false;
+    };
+    let replacement = Value::String((*flat).to_owned());
+    if let Some(obj) = item.as_object_mut() {
+        obj.insert("name".to_string(), replacement);
+        obj.remove("namespace");
     }
-    let flat = flatten_namespace_tool_name(&namespace, &name);
-    match owners.get(&flat) {
-        Some(entry) if entry.namespace == namespace && entry.name == name => {
-            obj.insert("name".to_string(), json!(flat));
-            obj.remove("namespace");
-            true
-        }
-        _ => false,
-    }
+    true
 }
 
 fn restore_value(value: &mut Value, map: &HashMap<String, NamespacedName>) -> bool {
@@ -332,9 +314,42 @@ fn restore_value(value: &mut Value, map: &HashMap<String, NamespacedName>) -> bo
 }
 
 #[cfg(test)]
+pub(crate) fn namespace_restore_map(body: &Value) -> HashMap<String, NamespacedName> {
+    NamespaceDeclarations::capture(body).unwrap().into_restore_map().unwrap()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn checked_budget_precedes_flatten_and_restore_even_for_duplicates() {
+        let mut remaining = usize::MAX;
+        assert!(charge_namespace(&mut remaining, usize::MAX, 1).is_err());
+        let mut body = json!({"tools":[{"type":"namespace","name":"fs","children":[
+            {"type":"function","name":"read"}, {"type":"function","name":"read"}
+        ]}]});
+        let before = body.clone();
+        assert!(NamespaceDeclarations::with_budget(&body, 267).is_err());
+        assert!(flatten_with_budget(&mut body, 267).is_err());
+        assert_eq!(body, before);
+        let map = NamespaceDeclarations::with_budget(&body, 268).unwrap().into_restore_map().unwrap();
+        assert!(flatten_with_budget(&mut body, 268).unwrap());
+        assert_eq!(body["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(body["tools"][0]["name"], "fs__read");
+        assert_eq!(map["fs__read"].namespace, "fs");
+    }
+
+    #[test]
+    fn repeated_history_references_preserve_identity() {
+        let mut body = namespace_request();
+        let call = body["input"][0].clone();
+        body["input"] = json!([call, {"nested":[call]}]);
+        flatten_request_namespaces(&mut body).unwrap();
+        assert_eq!(body["input"][0]["name"], "mcp__files____read");
+        assert_eq!(body["input"][1]["nested"][0]["name"], "mcp__files____read");
+    }
 
     fn namespace_request() -> Value {
         json!({

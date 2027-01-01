@@ -825,7 +825,9 @@ async fn install_and_restart(
         crate::remove_tray_icon_before_exit(&app);
         crate::destroy_single_instance_lock(&app);
         tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+        crate::exit_log::intent(crate::exit_log::Intent::Update);
         update.install(bytes).map_err(|e| {
+            crate::exit_log::intent(crate::exit_log::Intent::None);
             format!(
                 "Windows 更新安装失败: {e}。已执行退出前清理，代理或 Live 接管可能已暂停；请重启应用或重新开启代理后再试。"
             )

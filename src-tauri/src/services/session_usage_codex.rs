@@ -37,7 +37,6 @@ use rust_decimal::Decimal;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::fs;
-use std::io::BufRead;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 #[cfg(windows)]
@@ -53,11 +52,16 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 
 mod reprice;
+#[path = "session_usage_codex_receipts.rs"]
+mod receipts;
+#[path = "session_usage_codex_line.rs"]
+mod line_reader;
+use line_reader::read_line as read_record;
 
 const CODEX_THREAD_REQUEST_ID_PREFIX: &str = "codex_session:thread-v1";
 
 /// 累计 token 用量（跟踪 total_token_usage 字段）
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 struct CumulativeTokens {
     input: u64,
     cached_input: u64,
@@ -66,7 +70,7 @@ struct CumulativeTokens {
 }
 
 /// 单次 API 调用的 token 增量
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 struct DeltaTokens {
     input: u32,
     cached_input: u32,
@@ -227,6 +231,10 @@ struct ParsedTokenEvent {
     /// 不占用 `token_count` 序号的用量。远程压缩只写 `token_usage_record` 时用它，
     /// 避免把后面每次请求的 `event_index` 都往后挤。
     request_suffix: Option<String>,
+    response_id: Option<String>,
+    snapshot_source: Option<String>,
+    total: Option<CumulativeTokens>,
+    exact: bool,
     model: String,
     speed: SpeedTier,
     reasoning_effort: Option<String>,
@@ -366,8 +374,8 @@ struct RequestTimer {
 const SAME_FLUSH_SLACK_MS: i64 = 100;
 
 impl RequestTimer {
-    fn observe_line(&mut self, line: &str) {
-        let Some((timestamp_ms, kind)) = classify_timing_line(line) else {
+    fn observe(&mut self, line: &str, timing: Option<(i64, TimingLine)>) {
+        let Some((timestamp_ms, kind)) = timing else {
             return;
         };
         match kind {
@@ -502,11 +510,11 @@ struct ParsedCodexFile {
     /// `token_usage_record` 后面紧跟 last 全 0 的 `token_count` 时补记的用量。
     usage_record_events: Vec<ParsedTokenEvent>,
     line_offset: i64,
-    /// Bytes actually read, including an incomplete final record. Persisted in
-    /// `last_byte_offset` only to detect file changes, never used as a seek
-    /// position: parsing restarts at the beginning and `line_offset` tracks
-    /// consumed records so an incomplete tail can be retried after an append.
+    /// Absolute observed size, not necessarily a complete line boundary.
     observed_bytes: i64,
+    stamp: Option<ParentFileStamp>,
+    event_count: u32,
+    checkpoint: Option<Checkpoint>,
     has_billable_tokens: bool,
 }
 
@@ -537,6 +545,7 @@ struct CodexReplayCaches {
     parent_timelines: HashMap<PathBuf, CachedParentTimeline>,
     fork_evidence: HashMap<PathBuf, Arc<ForkFileEvidence>>,
     replay_prefixes: HashMap<PathBuf, CachedReplayPrefix>,
+    checkpoints: HashMap<PathBuf, Checkpoint>,
     pending: HashMap<PathBuf, PendingEntry>,
 }
 
@@ -690,6 +699,9 @@ pub(crate) fn reset_codex_usage_on_conn(
             [],
         )
         .map_err(|error| AppError::Database(format!("清理 Codex 会话明细失败: {error}")))?;
+    }
+    if sqlite_table_exists(conn, "session_usage_dedup")? {
+        conn.execute("DELETE FROM session_usage_dedup WHERE data_source='codex_session'", [])?;
     }
     if sqlite_table_exists(conn, "usage_daily_rollups")?
         && sqlite_column_exists(conn, "usage_daily_rollups", "provider_id")?
@@ -1055,7 +1067,9 @@ fn signature_for_last_usage(usage: &CumulativeTokens) -> TokenUsageSignature {
     }
 }
 
+#[derive(Debug)]
 struct PendingUsageRecord {
+    has_response: bool,
     key: String,
     usage: CumulativeTokens,
     timestamp: Option<String>,
@@ -1086,6 +1100,10 @@ fn push_unmatched_usage(
         delta,
         event_index: None,
         request_suffix: Some(format!("usage:{}", pending.key)),
+        response_id: pending.has_response.then_some(pending.key),
+        snapshot_source: None,
+        exact: true,
+        total: None,
         model: pending.model,
         speed: pending.speed,
         reasoning_effort: pending.reasoning_effort,
@@ -1388,7 +1406,7 @@ fn last_tier_in_file(path: &Path) -> Option<SpeedTier> {
     let mut reader = codex_rollout_file::reader_from_file(path, file).ok()?;
     let mut bytes = Vec::new();
     let mut tier = None;
-    while reader.read_until(b'\n', &mut bytes).ok()? > 0 {
+    while read_record(&mut reader, &mut bytes).ok()? > 0 {
         let line = std::str::from_utf8(&bytes).unwrap_or_default();
         if line.contains("\"thread_settings_applied\"") || line.contains("\"turn_context\"") {
             if let Ok(value) = serde_json::from_str::<serde_json::Value>(line) {
@@ -1421,14 +1439,28 @@ fn parse_codex_file(
     parse_codex_file_with_index(file_path, root_thread_id, None)
 }
 
+#[path = "session_usage_codex_checkpoint.rs"]
+mod checkpoint;
+use checkpoint::Checkpoint;
+
 fn parse_codex_file_with_index(
     file_path: &Path,
     root_thread_id: Option<String>,
     rollout_index: Option<&RolloutIndex>,
 ) -> Result<ParsedCodexFile, AppError> {
+    parse_from_checkpoint(file_path, root_thread_id, rollout_index, None)
+}
+
+fn parse_from_checkpoint(
+    file_path: &Path,
+    root_thread_id: Option<String>,
+    rollout_index: Option<&RolloutIndex>,
+    checkpoint: Option<Checkpoint>,
+) -> Result<ParsedCodexFile, AppError> {
+    use std::io::{Seek, SeekFrom};
     #[cfg(test)]
     tests::record_codex_parse(file_path);
-    let file =
+    let mut file =
         fs::File::open(file_path).map_err(|e| AppError::Config(format!("无法打开文件: {e}")))?;
     // 压缩文件（`.jsonl.zst`）的 observed_bytes 记磁盘上的压缩大小：
     // 它只用来和下轮的文件大小比对，记解压后长度会让每轮都重新解压。
@@ -1440,6 +1472,20 @@ fn parse_codex_file_with_index(
         )
     } else {
         None
+    };
+    let stamp = if compressed_size.is_none() && root_thread_id.is_some()
+        && leading_thread_id_from_filename(file_path).is_none() {
+        ParentFileStamp::from_file(&file)
+    } else { None };
+    let witness = stamp.and_then(|_| file.try_clone().ok());
+    let resume = match (checkpoint, stamp) {
+        (Some(c), Some(stamp)) => {
+            let resume = c.resume(&mut file, &stamp);
+            file.seek(SeekFrom::Start(resume.as_ref().map_or(0, |c| c.boundary as u64)))
+                .map_err(|e| AppError::Config(format!("无法定位 Codex 日志: {e}")))?;
+            resume
+        }
+        _ => None,
     };
     let mut reader = codex_rollout_file::reader_from_file(file_path, file)
         .map_err(|e| AppError::Config(format!("无法打开文件: {e}")))?;
@@ -1477,13 +1523,34 @@ fn parse_codex_file_with_index(
     let mut observed_bytes = 0i64;
     let mut has_billable_tokens = false;
     let mut timer = RequestTimer::default();
-    let mut bytes = Vec::new();
+    let mut raw = Vec::new();
+    let mut projected = Vec::new();
+    let mut guard = checkpoint::Guard::default();
 
+    if let Some(c) = resume {
+        guard = c.guard;
+        root_meta_seen = true;
+        meta_thread_id = root_thread_id.clone();
+        root_timestamp = c.root_timestamp;
+        line_offset = c.line;
+        observed_bytes = c.boundary;
+        current_model = c.model;
+        current_speed = c.speed;
+        current_reasoning_effort = c.effort;
+        timer = c.timer;
+        total_high_water = c.high_water;
+        last_signature_by_source = c.sources;
+        previous_token_signature = c.previous;
+        event_index = c.index;
+        pending_usage = c.pending;
+    }
+    let mut boundary = observed_bytes;
+    let mut unterminated = false;
     loop {
-        bytes.clear();
-        let read = reader
-            .read_until(b'\n', &mut bytes)
+        let read = checkpoint::read(&mut reader, &mut raw, &mut projected)
             .map_err(|e| AppError::Config(format!("无法读取 Codex 日志: {e}")))?;
+        let bytes = if read < line_reader::SMALL { &raw } else { &projected };
+        let start = observed_bytes as u64;
         // Count the incomplete suffix too, so an unchanged crashed/closed
         // rollout is skipped rather than fully reparsed on every sync pass.
         observed_bytes += read as i64;
@@ -1497,28 +1564,30 @@ fn parse_codex_file_with_index(
         {
             break;
         }
+        unterminated = !bytes.ends_with(b"\n");
+        boundary = observed_bytes;
         line_offset += 1;
-        let line = match std::str::from_utf8(&bytes) {
-            Ok(line) => line,
-            Err(_) => continue,
+        let line = std::str::from_utf8(bytes).unwrap_or_default();
+        let timing = if read >= line_reader::SMALL {
+            line_reader::timing(line)
+        } else {
+            classify_timing_line(line)
         };
-        if line.trim().is_empty() {
-            continue;
+        // The cheap tag filter is inconclusive for escaped type names or
+        // unrelated values containing the literal event_msg tag.
+        let candidate = is_usage_line(line) || line.contains("\\u")
+            || line.contains("\"turn_context\"") || line.contains("\"session_meta\"")
+            || line.contains("\"token_usage_record\"");
+        let value = candidate.then(|| serde_json::from_str::<serde_json::Value>(line).ok()).flatten();
+        let event_type = value.as_ref().and_then(|v| v.get("type")?.as_str());
+        if witness.is_some() {
+            let usage = matches!(event_type, Some("session_meta" | "turn_context" | "token_usage_record"))
+                || (event_type == Some("event_msg") && matches!(value.as_ref().and_then(|v| v.pointer("/payload/type")?.as_str()),
+                    Some("thread_settings_applied" | "token_count")));
+            guard.observe(start, read, &raw, line, &timing, usage);
         }
-
-        timer.observe_line(line);
-
-        if !is_usage_line(line) {
-            continue;
-        }
-
-        let value: serde_json::Value = match serde_json::from_str(line) {
-            Ok(value) => value,
-            Err(_) => continue,
-        };
-        let Some(event_type) = value.get("type").and_then(serde_json::Value::as_str) else {
-            continue;
-        };
+        timer.observe(line, timing);
+        let (Some(value), Some(event_type)) = (value.as_ref(), event_type) else { continue; };
 
         match event_type {
             "session_meta" if !root_meta_seen => {
@@ -1706,6 +1775,7 @@ fn parse_codex_file_with_index(
                     history_base_thread_id.as_deref(),
                     rollout_index,
                 );
+                let mut response_id = None;
                 let mut request_model = None;
                 let mut request_speed = current_speed;
                 let mut request_reasoning_effort = current_reasoning_effort.clone();
@@ -1719,6 +1789,7 @@ fn parse_codex_file_with_index(
                     if covered {
                         // 档位和模型可能在请求结束和补写 token_count 之间变更。
                         // 优先使用 token_count 明确回报的模型，否则沿用请求当时的设置。
+                        response_id = pending.has_response.then_some(pending.key);
                         request_speed = pending.speed;
                         request_reasoning_effort = pending.reasoning_effort;
                         if reported_model.is_none() && pending.model != "unknown" {
@@ -1741,7 +1812,7 @@ fn parse_codex_file_with_index(
                     && (last_signature_by_source.get(&snapshot_source) == Some(&signature)
                         || previous_token_signature.as_ref() == Some(&signature));
                 if has_total_snapshot {
-                    last_signature_by_source.insert(snapshot_source, signature.clone());
+                    last_signature_by_source.insert(snapshot_source.clone(), signature.clone());
                 }
                 previous_token_signature = Some(signature.clone());
 
@@ -1798,7 +1869,7 @@ fn parse_codex_file_with_index(
                 } else {
                     continue;
                 };
-                if let Some(total) = total {
+                if let Some(total) = total.clone() {
                     if let Some(high_water) = total_high_water.as_mut() {
                         update_high_water(high_water, &total);
                     } else {
@@ -1838,6 +1909,10 @@ fn parse_codex_file_with_index(
                     delta,
                     event_index: nonzero_index,
                     request_suffix: None,
+                    response_id,
+                    snapshot_source,
+                    exact: request_usage.is_some(),
+                    total,
                     model: request_model.unwrap_or_else(|| current_model.clone()),
                     speed: request_speed,
                     reasoning_effort: request_reasoning_effort,
@@ -1877,6 +1952,7 @@ fn parse_codex_file_with_index(
                     rollout_index,
                 );
                 pending_usage = Some(PendingUsageRecord {
+                    has_response: !response_id.trim().is_empty(),
                     key,
                     usage,
                     timestamp: value
@@ -1892,7 +1968,23 @@ fn parse_codex_file_with_index(
         }
     }
 
+    let checkpoint = match (stamp, witness) {
+        (Some(stamp), Some(file)) if !unterminated && root_meta_seen
+            && meta_thread_id == root_thread_id && bounded_history.is_none()
+            && matches!(parent, ParentResolution::None) && stamp.size == observed_bytes as u64 => {
+            Checkpoint {
+                stamp, guard, line: line_offset, boundary, root_timestamp,
+                model: current_model, speed: current_speed, effort: current_reasoning_effort,
+                timer, high_water: total_high_water, sources: last_signature_by_source,
+                previous: previous_token_signature, index: event_index, pending: pending_usage,
+            }.checked(file)
+        }
+        _ => None,
+    };
     Ok(ParsedCodexFile {
+        stamp,
+        event_count: event_index,
+        checkpoint,
         root_thread_id,
         meta_thread_id,
         root_meta_seen,
@@ -2140,7 +2232,7 @@ fn load_parent_timeline(
         bytes.clear();
         // I/O/decompression failures are not evidence of stable content. Do
         // not cache a partial timeline or suppress its next resolution attempt.
-        let read = reader.read_until(b'\n', &mut bytes).map_err(|error| {
+        let read = read_record(&mut reader, &mut bytes).map_err(|error| {
             ParentSignatureError::transient(format!(
                 "无法读取父 rollout {}: {error}",
                 parent_path.display()
@@ -2449,7 +2541,10 @@ fn update_codex_sync_state_on_conn(
         "UPDATE session_log_sync
          SET last_byte_offset = ?1, parser_state = ?3, reasoning_effort_synced = 1
          WHERE file_path = ?2",
-        rusqlite::params![parsed.observed_bytes, file_path, reprice::VERSION],
+        rusqlite::params![parsed.observed_bytes, file_path,
+            parsed.stamp.map_or_else(|| reprice::VERSION.to_owned(), |stamp| {
+                format!("{}#{}", checkpoint::cursor_state(Some(stamp)), parsed.event_count)
+            })],
     )?;
     Ok(())
 }
@@ -2553,7 +2648,7 @@ fn read_fork_file_evidence(path: &Path) -> Option<Arc<ForkFileEvidence>> {
     let mut line_offset = 0i64;
     loop {
         bytes.clear();
-        if reader.read_until(b'\n', &mut bytes).ok()? == 0 {
+        if read_record(&mut reader, &mut bytes).ok()? == 0 {
             break;
         }
         line_offset += 1;
@@ -2809,11 +2904,7 @@ fn verified_bounded_fork(parsed: &ParsedCodexFile, index: &RolloutIndex) -> bool
             let mut parent_total = None;
             while used < end {
                 let mut bytes = Vec::new();
-                let n = reader
-                    .by_ref()
-                    .take(end - used)
-                    .read_until(b'\n', &mut bytes)
-                    .ok()?;
+                let n = read_record(&mut reader.by_ref().take(end - used), &mut bytes).ok()?;
                 if n == 0 || bytes.last() != Some(&b'\n') {
                     return None;
                 }
@@ -2896,6 +2987,9 @@ fn sync_single_codex_file(
             for event in &parsed.token_events {
                 if let Some(index) = event.event_index {
                     let request_id = format!("{CODEX_THREAD_REQUEST_ID_PREFIX}:{root}:{index}");
+                    if !receipts::matches_history(&tx, root, &request_id, event)? {
+                        continue;
+                    }
                     updated += backfill_reasoning_effort_on_conn(
                         &tx,
                         &request_id,
@@ -2907,6 +3001,9 @@ fn sync_single_codex_file(
             for event in &parsed.usage_record_events {
                 if let Some(suffix) = event.request_suffix.as_deref() {
                     let request_id = format!("{CODEX_THREAD_REQUEST_ID_PREFIX}:{root}:{suffix}");
+                    if !receipts::matches_history(&tx, root, &request_id, event)? {
+                        continue;
+                    }
                     updated += backfill_reasoning_effort_on_conn(
                         &tx,
                         &request_id,
@@ -2937,18 +3034,23 @@ fn sync_single_codex_file(
             .cursors
             .get(&file_path_str)
             .is_none_or(|cursor| cursor.parser_state.is_none());
-    let unchanged =
-        file_modified == last_modified && last_byte_offset == i64::try_from(file_size).ok();
-    if unchanged && (!legacy || !reprice::has_retained_usage(db, file_path)?) {
-        return Ok(CodexFileSyncResult::default());
-    }
-
-    // Capture child identity before parsing as well as before checking a
-    // pending entry: replacing a deferred child can preserve mtime and size.
-    // Unknown/inaccessible identity must not suppress the parser's retry/error.
+    // Compare physical identity before trusting equal mtime and size. Keep the
+    // witness in SQL: taking an in-memory checkpoint must not lose it on abort.
+    let prior = pass.cursors.get(&file_path_str)
+        .filter(|c| c.last_line_offset == last_offset && c.last_modified == last_modified)
+        .and_then(|c| c.parser_state.as_deref())
+        .and_then(|state| state.rsplit_once('#'))
+        .filter(|(key, _)| key.starts_with(reprice::VERSION));
     let child_file = fs::File::open(file_path)
         .ok()
         .and_then(|file| ParentFileStamp::from_file(&file));
+    let replaced = prior.is_some_and(|(key, _)| key.contains('|')
+        && key != checkpoint::cursor_state(child_file));
+    let unchanged = !replaced && file_modified == last_modified
+        && last_byte_offset == i64::try_from(file_size).ok();
+    if unchanged && (!legacy || !reprice::has_retained_usage(db, file_path)?) {
+        return Ok(CodexFileSyncResult::default());
+    }
     let pending = replay_caches()
         .lock()
         .ok()
@@ -2979,16 +3081,29 @@ fn sync_single_codex_file(
         }
     }
 
+    // Take rather than copy: any failure or deferred decision invalidates it.
+    let resume = replay_caches().lock().ok()
+        .and_then(|mut cache| cache.checkpoints.remove(file_path))
+        .filter(|cp| pass.cursors.get(&file_path_str).is_some_and(|cursor| {
+            effort_synced && prior.is_some_and(|(key, count)| {
+                key == checkpoint::cursor_state(Some(cp.stamp)) && count.parse::<u32>() == Ok(cp.index)
+            })
+                && cursor.last_line_offset == last_offset && cp.line == last_offset
+                && cursor.last_modified == cp.stamp.modified_nanos
+                && last_byte_offset == Some(cp.stamp.size as i64)
+        }));
     let parsed = match backfilled {
         Some(parsed) => parsed,
-        None => parse_codex_file_with_index(
+        None => parse_from_checkpoint(
             file_path,
             thread_id_from_filename(file_path),
             Some(rollout_index),
+            resume,
         )?,
     };
     if !parsed.has_billable_tokens {
         update_codex_sync_state(db, &file_path_str, file_modified, &parsed)?;
+        checkpoint::publish(file_path, parsed, file_modified);
         return Ok(CodexFileSyncResult::default());
     }
     let Some(root_thread_id) = parsed.root_thread_id.as_deref() else {
@@ -3134,7 +3249,17 @@ fn sync_single_codex_file(
             return Ok(result);
         }
     }
-    let mut to_insert: Vec<(&ParsedTokenEvent, String)> = Vec::new();
+    // A rewrite can move a new request above the old line cursor even if the
+    // replacement grew. Prefer the stable request-id ordinal for local cursors;
+    // keep inherited archive/legacy line barriers (old details can be rolled up).
+    let previous_count = prior.filter(|_| parsed.stamp.is_some())
+        .and_then(|(_, count)| count.parse::<u32>().ok());
+    let rotated = parsed.stamp.is_some() && pass.cursors.get(&file_path_str).is_some_and(|c| {
+        c.last_line_offset == last_offset && c.last_byte_offset.is_some()
+            && (replaced || c.last_byte_offset.is_some_and(|size| size > parsed.observed_bytes)
+                || parsed.line_offset < last_offset)
+    });
+    let mut to_insert: Vec<(&ParsedTokenEvent, String, bool)> = Vec::new();
     for (token_offset, event) in parsed.token_events.iter().enumerate() {
         let Some(event_index) = event.event_index else {
             continue;
@@ -3145,24 +3270,24 @@ fn sync_single_codex_file(
             }
             continue;
         }
-        if event.line_offset <= last_offset {
+        if previous_count.is_none() && !rotated && event.line_offset <= last_offset {
             continue;
         }
-        to_insert.push((event, event_index.to_string()));
+        to_insert.push((event, event_index.to_string(), previous_count.is_some_and(|n| event_index <= n)));
     }
     for event in &parsed.usage_record_events {
         let Some(suffix) = event.request_suffix.as_deref() else {
             continue;
         };
-        if event.line_offset <= last_offset {
+        if !rotated && event.line_offset <= last_offset {
             continue;
         }
-        to_insert.push((event, suffix.to_string()));
+        to_insert.push((event, suffix.to_string(), false));
     }
 
     // 分批事务写库：逐行 autocommit（journal_mode=delete 下每行一整套
-    // journal 建立/fsync/删除）是全量重导的最大耗时项。批内单条插入失败
-    // 沿用旧行为跳过该条继续；某批 commit 失败则该批整体回滚且游标不推进，
+    // journal 建立/fsync/删除）是全量重导的最大耗时项。任一插入或提交失败
+    // 则该批整体回滚且游标不推进，
     // 下一 pass 重扫时由 request_id 主键 + 指纹去重兜底，不会双算。
     //
     // session_id 记 root meta 的线程 ID：双段文件名（thread/revert 的替换
@@ -3181,12 +3306,15 @@ fn sync_single_codex_file(
         let mut batch_imported = 0u32;
         let mut batch_skipped = 0u32;
         let mut batch_suspected = 0u32;
-        for (event, suffix) in batch {
-            let request_id = format!("{CODEX_THREAD_REQUEST_ID_PREFIX}:{root_thread_id}:{suffix}");
+        let mut ledger = receipts::Batch::load(&tx, root_thread_id)?;
+        for (event, suffix, behind) in batch {
+            let Some((request_id, delta)) = ledger.claim(&tx, root_thread_id, event, suffix, *behind)? else {
+                continue;
+            };
             match insert_codex_session_entry_on_conn(
                 &tx,
                 &request_id,
-                &event.delta,
+                &delta,
                 &event.model,
                 event.speed,
                 event.reasoning_effort.as_deref(),
@@ -3195,15 +3323,12 @@ fn sync_single_codex_file(
                 event.timing,
                 &mut batch_suspected,
                 &mut pass.pricing,
-            ) {
-                Ok(true) => batch_imported += 1,
-                Ok(false) => batch_skipped += 1,
-                Err(e) => {
-                    log::warn!("[CODEX-SYNC] 插入失败 ({request_id}): {e}");
-                    batch_skipped += 1;
-                }
+            )? {
+                true => batch_imported += 1,
+                false => batch_skipped += 1,
             }
         }
+        ledger.save(&tx)?;
         if is_last_batch {
             // 游标推进与最后一批数据同事务提交：中途崩溃时两者一起回滚，
             // 不会出现"游标已推进但数据缺失"的丢数据窗口。
@@ -3220,6 +3345,7 @@ fn sync_single_codex_file(
     if to_insert.is_empty() {
         update_codex_sync_state(db, &file_path_str, file_modified, &parsed)?;
     }
+    checkpoint::publish(file_path, parsed, file_modified);
     Ok(result)
 }
 
@@ -3356,11 +3482,16 @@ fn insert_codex_session_entry_on_conn(
                 pricing_tier,
             ]))
         .map_err(|e| AppError::Database(format!("插入 Codex 会话日志失败: {e}")))?;
-    if inserted_rows > 0 {
-        Database::apply_session_peak_pricing(conn, request_id, model, None, None)?;
+    if inserted_rows == 0 {
+        // IGNORE can suppress constraints or a trigger, not just duplicate IDs.
+        // Never advance the cursor unless the request actually exists.
+        if super::usage_stats::proxy_request_id_exists(conn, request_id)? {
+            return Ok(false);
+        }
+        return Err(AppError::Database("Codex 会话日志未写入".into()));
     }
-
-    Ok(inserted_rows > 0)
+    Database::apply_session_peak_pricing(conn, request_id, model, None, None)?;
+    Ok(true)
 }
 
 fn codex_usage(delta: &DeltaTokens, model: &str) -> TokenUsage {
@@ -3392,6 +3523,37 @@ fn codex_costs(
 fn find_codex_pricing(conn: &rusqlite::Connection, model_id: &str) -> Option<ModelPricing> {
     find_model_pricing(conn, &normalize_codex_model(model_id))
 }
+
+#[cfg(all(test, windows))]
+pub(crate) fn diagnostic_sync_rollout(db: &Database, file: &Path, expected: (u32, i64, i64)) {
+    // Bypass home discovery; run the same per-file entry as the background pass.
+    let index = build_rollout_index(&[file.to_owned()]);
+    let mut pass = CodexSyncPass::load(db).unwrap();
+    let key = file.to_str().unwrap();
+    let metadata = file.metadata().unwrap();
+    let fast_path = pass.cursors.get(key).is_some_and(|c| {
+        c.reasoning_effort_synced && c.parser_state.is_some()
+            && c.last_modified == metadata_modified_nanos(&metadata)
+            && c.last_byte_offset == Some(metadata.len() as i64)
+    });
+    let start = std::time::Instant::now();
+    let result = sync_single_codex_file(db, file, &index, &mut pass).unwrap();
+    let elapsed = start.elapsed();
+    let saved = CodexSyncPass::load(db).unwrap();
+    let cursor = &saved.cursors[key];
+    let rows: i64 = db.conn.lock().unwrap().query_row(
+        "SELECT COUNT(*) FROM proxy_request_logs WHERE data_source='codex_session'", [], |r| r.get(0)
+    ).unwrap();
+    eprintln!("sync={elapsed:?} fast_path={fast_path} imported={} skipped={} suspected={} rows={rows} lines={} bytes={:?}", result.imported, result.skipped, result.suspected_duplicates, cursor.last_line_offset, cursor.last_byte_offset);
+    assert!(!result.deferred);
+    assert_eq!(fast_path, expected.0 == 0);
+    assert_eq!((result.imported, cursor.last_line_offset, rows), expected);
+    assert_eq!(cursor.last_byte_offset, Some(file.metadata().unwrap().len() as i64));
+}
+
+#[cfg(test)]
+#[path = "session_usage_codex_incremental_tests.rs"]
+mod incremental_tests;
 
 #[cfg(test)]
 mod tests;

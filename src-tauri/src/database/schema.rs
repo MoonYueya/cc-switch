@@ -392,6 +392,8 @@ impl Database {
         Self::add_column_if_missing(conn, "proxy_request_logs", "reasoning_effort", "TEXT")?;
         // Codex 的 Fast / 长上下文加价标签，同样只补可空列
         Self::add_column_if_missing(conn, "proxy_request_logs", "pricing_tier", "TEXT")?;
+        // NULL: historical or unmarked source. Never infer availability from token counts.
+        Self::add_column_if_missing(conn, "proxy_request_logs", "usage_known", "INTEGER")?;
         Self::add_column_if_missing(
             conn,
             "session_log_sync",
@@ -5731,7 +5733,8 @@ mod tests {
         let conn = Connection::open_in_memory()?;
         Database::create_tables_on_conn(&conn)?;
         conn.execute_batch(
-            "ALTER TABLE proxy_request_logs DROP COLUMN reasoning_effort;
+            "ALTER TABLE proxy_request_logs DROP COLUMN usage_known;
+             ALTER TABLE proxy_request_logs DROP COLUMN reasoning_effort;
              ALTER TABLE session_log_sync DROP COLUMN reasoning_effort_synced;
              INSERT INTO proxy_request_logs (
                 request_id, provider_id, app_type, model, input_tokens, total_cost_usd,
@@ -5760,6 +5763,12 @@ mod tests {
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )?;
         assert_eq!(usage, ("gpt-5".to_string(), 123, "0.25".to_string(), None));
+        let known: Option<bool> = conn.query_row(
+            "SELECT usage_known FROM proxy_request_logs WHERE request_id = 'existing'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(known, None);
         let cursor: (i64, i64, i64, i64, i64, Option<String>, bool) = conn.query_row(
             "SELECT last_modified, last_line_offset, last_synced_at, last_byte_offset,
                     last_tail_fingerprint, parser_state, reasoning_effort_synced

@@ -18,7 +18,7 @@ import { PricingMark } from "./PricingMark";
 import { AppGlyph, APP_DISPLAY_NAME } from "@/components/shell/AppGlyph";
 import type { AppId } from "@/lib/api";
 import {
-  isAgyUsagePending,
+  isUsageUnknown,
   isUnpricedUsage,
   omitsCacheWrites,
   pricingTiers,
@@ -705,7 +705,7 @@ export function RequestLogTable({
       ),
     };
 
-    if (isAgyUsagePending(log)) {
+    if (isUsageUnknown(log)) {
       const unknown = t("common.unknown");
       const muted = cn(usageTable.td, usageTable.muted);
       cells.cost = <td className={muted}>{unknown}</td>;
@@ -715,10 +715,11 @@ export function RequestLogTable({
         "cacheRead",
         "cacheWrite",
         "hitRate",
+        "speed",
       ] as const) {
         cells[id] = (
           <td className={muted} title={unknown}>
-            —
+            {log.usageKnown === false ? unknown : "—"}
           </td>
         );
       }

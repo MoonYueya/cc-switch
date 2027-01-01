@@ -28,6 +28,7 @@ mod custom;
 mod pii;
 mod secrets;
 
+use crate::proxy::providers::codex_chat_history::is_call_output_item_type;
 use crate::proxy::types::{
     PrivacyBuiltinOverride, PrivacyBuiltinRuleInfo, PrivacyCustomRule, PrivacyFilterConfig,
     PrivacyFilterPreviewResult, PrivacyRuleErrorCode, PrivacyRuleMatchType,
@@ -654,13 +655,350 @@ pub fn redact_request_body_with_config(
     placeholders: &Placeholders,
     config: &PrivacyFilterConfig,
 ) -> usize {
+    redact_configured(body, placeholders, config, config.filter_tool_results)
+}
+
+/// Native rewrites can introduce user text (e.g. a standalone receipt), but
+/// existing tool results were already handled on the original or the patch.
+pub(super) fn redact_native_replay_text(
+    body: &mut Value,
+    placeholders: &Placeholders,
+    config: &PrivacyFilterConfig,
+) -> usize {
+    redact_configured(body, placeholders, config, false)
+}
+
+fn redact_configured(
+    body: &mut Value,
+    placeholders: &Placeholders,
+    config: &PrivacyFilterConfig,
+    tool_results: bool,
+) -> usize {
     let custom_filter = filter_for_config(config);
     let r = Redactor {
         filter: custom_filter.as_deref().unwrap_or_else(|| global()),
         placeholders,
-        tool_results: config.filter_tool_results,
+        tool_results,
     };
     redact_body(&r, body)
+}
+
+/// Supplemental coverage for open-ended, fully parsed native history only.
+/// Keep the ordinary scope for known model text, call parameters, tool results
+/// and opaque media. Unknown payloads have no such exemption, even when nested.
+pub(super) fn redact_history_extensions(
+    body: &mut Value,
+    placeholders: &Placeholders,
+    config: &PrivacyFilterConfig,
+) {
+    let custom = filter_for_config(config);
+    let r = Redactor {
+        filter: custom.as_deref().unwrap_or_else(|| global()),
+        placeholders,
+        tool_results: config.filter_tool_results,
+    };
+    // The ordinary pass owns instructions and scalar input. Keep routing,
+    // schemas and declarations intact, including on a partial body override.
+    for (key, value) in body.as_object_mut().into_iter().flatten() {
+        match key.as_str() {
+            "type" | "model" | "instructions" | "input" | "tools" | "tool_choice" | "text"
+            | "include" | "client_metadata" | "prompt_cache_key" | "prompt_cache_retention"
+            | "service_tier" | "truncation" | "previous_response_id" | "safety_identifier"
+            | "access_programs" => continue,
+            "conversation" if value.is_string() => continue,
+            "conversation" => redact_extension(&r, value, &["id"]),
+            "reasoning" => redact_extension(&r, value, &["effort", "summary", "generate_summary"]),
+            "stream_options" => redact_extension(&r, value, &["reasoning_summary_delivery"]),
+            _ => redact_extension(&r, value, &[]),
+        }
+    }
+    let Some(items) = body.get_mut("input").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for item in items {
+        let model = is_model_message(item);
+        let Some(obj) = item.as_object_mut() else {
+            continue;
+        };
+        let kind = obj
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("message")
+            .to_owned();
+        // Direct string fields owned by this record, never blanket exemptions
+        // for keys with the same spelling in arbitrary extension objects.
+        let controls: &[&str] = match kind.as_str() {
+            "message" => &["role", "phase", "encrypted_content"],
+            "agent_message" => &["author", "recipient"],
+            "function_call" => &[
+                "name",
+                "call_id",
+                "namespace",
+                "encrypted_content",
+                "encrypted_function_args",
+            ],
+            "local_shell_call" => &["call_id", "encrypted_content"],
+            "local_shell_call_output" => &["call_id"],
+            "custom_tool_call" => &["name", "call_id", "namespace", "encrypted_content"],
+            "function_call_output" | "custom_tool_call_output" => &["name", "call_id", "namespace"],
+            "tool_search_call" => &["call_id", "namespace", "execution", "encrypted_content"],
+            "tool_search_output" => &["call_id", "namespace", "execution"],
+            "tool_reference" => &["name"],
+            "tool_result" => &["tool_use_id"],
+            "additional_tools" => &["role"],
+            "reasoning" | "compaction" | "compaction_summary" | "context_compaction"
+            | "web_search_call" => &["encrypted_content"],
+            "configuration_update" | "item_reference" => &[],
+            _ => {
+                redact_extension(&r, item, &[]);
+                continue;
+            }
+        };
+        for (key, value) in obj {
+            let key = key.as_str();
+            if value.is_string()
+                && (matches!(key, "type" | "id" | "status") || controls.contains(&key))
+            {
+                continue;
+            }
+            match (kind.as_str(), key) {
+                // Only the returned sources are results, not the search parameters.
+                ("web_search_call", "action") if r.tool_results && value["type"] == "search" => {
+                    if let Some(Value::Array(sources)) = value.get_mut("sources") {
+                        for source in sources.iter_mut().filter(|s| s["type"] == "url") {
+                            redact_extension(&r, source, &["url"]);
+                        }
+                    }
+                }
+                ("web_search_call" | "local_shell_call", "action")
+                | ("function_call" | "tool_search_call", "arguments")
+                | ("custom_tool_call", "input")
+                | ("tool_search_output" | "additional_tools", "tools") => continue,
+                ("function_call", "extra_content") if value.is_object() => {
+                    // Preserved on converted tool calls by codex_chat_history.
+                    for (name, field) in value.as_object_mut().into_iter().flatten() {
+                        match name.as_str() {
+                            "type" => continue,
+                            "google" => redact_extension(&r, field, &["thought_signature"]),
+                            _ => redact_extension(&r, field, &[]),
+                        }
+                    }
+                }
+                ("configuration_update", "reasoning") => redact_extension(&r, value, &["effort"]),
+                ("message", "refusal") if model && value.is_string() => continue,
+                ("message", "content") => {
+                    let owner = if model {
+                        HistoryContent::Model
+                    } else {
+                        HistoryContent::Filtered
+                    };
+                    redact_history_content(&r, value, owner);
+                }
+                ("agent_message", "content") => {
+                    redact_history_content(&r, value, HistoryContent::Agent);
+                }
+                ("reasoning", "content" | "summary") => {
+                    redact_history_content(&r, value, HistoryContent::Reasoning);
+                }
+                (kind, "output") if is_call_output_item_type(kind) => {
+                    // A result with a model role was skipped by redact_responses_input.
+                    redact_history_result(&r, value, !model);
+                }
+                ("tool_result", "content") | ("local_shell_call_output", "output") => {
+                    redact_history_result(&r, value, false);
+                }
+                _ => redact_extension(&r, value, &[]),
+            }
+        }
+    }
+}
+
+// Only the immediate owner can designate non-text fields. Nested extension
+// objects don't inherit exemptions, but no replacement may rewrite a type tag.
+fn redact_extension(r: &Redactor, value: &mut Value, controls: &[&str]) {
+    match value {
+        Value::Object(fields) => {
+            for (key, child) in fields {
+                if child.is_string() && (key == "type" || controls.contains(&key.as_str())) {
+                    continue;
+                }
+                redact_extension(r, child, &[]);
+            }
+        }
+        Value::Array(values) => {
+            for child in values {
+                redact_extension(r, child, &[]);
+            }
+        }
+        _ => {
+            redact_string(r, value);
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HistoryContent {
+    Filtered, // redact_content already handled scalar text, text blocks and nested tool results
+    Model,
+    Reasoning,
+    Agent,
+    ToolResult { filtered: bool }, // object wrappers aren't visited by redact_content
+}
+
+fn redact_history_result(r: &Redactor, value: &mut Value, filtered: bool) {
+    if !r.tool_results {
+        return;
+    }
+    match value {
+        Value::String(_) if filtered => {}
+        Value::Array(_) => redact_history_content(r, value, HistoryContent::ToolResult { filtered }),
+        _ => redact_history_part(r, value, HistoryContent::ToolResult { filtered: false }),
+    }
+}
+
+fn redact_history_content(r: &Redactor, value: &mut Value, owner: HistoryContent) {
+    match value {
+        Value::Array(parts) => {
+            for part in parts {
+                redact_history_part(r, part, owner);
+            }
+        }
+        Value::String(_)
+            if matches!(
+                owner,
+                HistoryContent::Filtered | HistoryContent::Model | HistoryContent::Reasoning
+            ) => {}
+        _ => redact_extension(r, value, &[]),
+    }
+}
+
+fn redact_history_part(r: &Redactor, part: &mut Value, owner: HistoryContent) {
+    use HistoryContent::*;
+    let result = matches!(owner, ToolResult { .. });
+    let filtered = matches!(owner, Filtered | ToolResult { filtered: true });
+    let Some(fields) = part.as_object_mut() else {
+        // A tool can return a whole inline image instead of a typed part.
+        if result && part.is_string() {
+            redact_tool_content(r, part);
+            return;
+        }
+        return redact_extension(r, part, &[]);
+    };
+    let kind = fields.get("type").and_then(Value::as_str);
+    let controls: &[&str] = match kind {
+        Some("text" | "input_text" | "output_text") if filtered || owner == Model => &["text"],
+        Some("refusal") if owner == Model => &["refusal"],
+        Some("summary_text" | "reasoning_text") if owner == Reasoning => &["text"],
+        Some("encrypted_content") if owner == Agent => {
+            // `text` is a fallback payload, not a second opaque field.
+            if fields.contains_key("encrypted_content") {
+                &["encrypted_content"]
+            } else {
+                &["text"]
+            }
+        }
+        Some("thinking") => &["thinking", "signature"],
+        Some("redacted_thinking") => &["data"],
+        Some("image") if result && is_mcp_image(fields) => &["mimeType", "data"],
+        Some("input_image" | "image_url") => &["file_id", "detail"],
+        Some("input_file") => &["file_id", "file_data"],
+        Some("input_audio") => &["file_id"],
+        Some("tool_reference") => &["name"],
+        Some("tool_result") => &["tool_use_id"],
+        Some("tool_use") => &["id", "name"],
+        _ => &[],
+    };
+    let tool_result = kind == Some("tool_result");
+    let tool_use = kind == Some("tool_use");
+    let image = matches!(kind, Some("input_image" | "image_url"))
+        || (result && !fields.contains_key("type"));
+    let audio = kind == Some("input_audio");
+    let output_text = owner == Model && kind == Some("output_text");
+    for (key, child) in fields {
+        match key.as_str() {
+            "type" => continue,
+            k if child.is_string() && controls.contains(&k) => continue,
+            "input" if tool_use => continue,
+            "content" if tool_result => redact_history_result(r, child, filtered),
+            "content" if result => redact_history_result(r, child, false),
+            "annotations" if output_text && child.is_array() => {
+                for annotation in child.as_array_mut().unwrap() {
+                    let ids: &[&str] = match annotation["type"].as_str() {
+                        Some("file_citation" | "file_path") => &["file_id"],
+                        Some("container_file_citation") => &["container_id", "file_id"],
+                        _ => &[],
+                    };
+                    redact_extension(r, annotation, ids);
+                }
+            }
+            "image_url" if image => redact_media_source(r, child, "data:image"),
+            "audio_url" if audio => redact_media_source(r, child, "data:audio"),
+            "input_audio" if audio => redact_extension(r, child, &["data", "format"]),
+            _ => redact_extension(r, child, &[]),
+        }
+    }
+}
+
+// Match the whole inline source without copying or decoding large payloads.
+// A prefix in ordinary text must not hide the remainder from the filter.
+fn is_inline_media_url(s: &str, media: &str) -> bool {
+    let s = s.trim_start();
+    if !s.get(..media.len()).is_some_and(|prefix| prefix.eq_ignore_ascii_case(media)) {
+        return false;
+    }
+    let Some((header, data)) = s.trim_end().split_once(',') else {
+        return false;
+    };
+    let Some((mime, encoding)) = header.rsplit_once(';') else {
+        return false;
+    };
+    encoding.eq_ignore_ascii_case("base64") && is_base64_media(mime, media, data)
+}
+
+fn is_mcp_image(fields: &serde_json::Map<String, Value>) -> bool {
+    matches!(
+        (fields.get("type"), fields.get("mimeType"), fields.get("data")),
+        (Some(kind), Some(Value::String(mime)), Some(Value::String(data)))
+            if kind == "image" && is_base64_media(mime, "image", data)
+    )
+}
+
+fn is_base64_media(mime: &str, media: &str, data: &str) -> bool {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    let Some((family, rest)) = mime.split_once('/') else {
+        return false;
+    };
+    // RFC 6838 restricted names; in particular, another slash is not a subtype.
+    let mut parts = rest.split(';');
+    let subtype = parts.next().unwrap_or_default();
+    let token = |s: &str| {
+        !s.is_empty()
+            && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+    };
+    if !family.eq_ignore_ascii_case(media)
+        || subtype.len() > 127
+        || !subtype.starts_with(|c: char| c.is_ascii_alphanumeric())
+        || !subtype.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$&-^_.+".contains(&b))
+        || !parts.all(|p| p.split_once('=').is_some_and(|(k, v)| token(k) && token(v)))
+    {
+        return false;
+    }
+    // Only the last quartet may contain padding and needs a pad-bit check.
+    let Some((prefix, last)) = data.as_bytes().split_last_chunk::<4>() else {
+        return false;
+    };
+    prefix.len() % 4 == 0
+        && STANDARD.decode_slice(last, &mut [0; 3]).is_ok()
+        && prefix.iter().all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'))
+}
+
+fn redact_media_source(r: &Redactor, source: &mut Value, media: &str) {
+    let url = source.as_str().or_else(|| source.get("url")?.as_str());
+    if !url.is_some_and(|s| is_inline_media_url(s, media)) {
+        redact_extension(r, source, &["detail"]);
+    } else if source.is_object() {
+        redact_extension(r, source, &["url", "detail"]);
+    }
 }
 
 fn redact_body(r: &Redactor, body: &mut Value) -> usize {
@@ -763,6 +1101,64 @@ fn redact_content(r: &Redactor, content: &mut Value) -> usize {
     }
 }
 
+// Scalar results can carry the image directly. Preserve the bytes before
+// either the entropy filter or custom keywords can damage the payload.
+fn redact_tool_content(r: &Redactor, content: &mut Value) -> usize {
+    if let Value::String(s) = content {
+        if is_inline_media_url(s, "data:image") {
+            return 0;
+        }
+        if let Some(count) = redact_mcp_json(r, s) {
+            return count;
+        }
+    }
+    redact_content(r, content)
+}
+
+// Only parse likely MCP results, once. Preserve the original text and matching
+// semantics of ordinary JSON, even if it mentions some of the same fields.
+fn redact_mcp_json(r: &Redactor, text: &mut String) -> Option<usize> {
+    if !text.trim_start().starts_with(['{', '['])
+        || !text.contains("\"mimeType\"")
+        || !text.contains("\"image\"")
+        || !text.contains("\"data\"")
+    {
+        return None;
+    }
+    let mut parsed = super::large_responses::bounded_tool_result(text)?;
+    let mut found = false;
+    let count = redact_mcp_parts(r, &mut parsed, &mut found);
+    if !found {
+        return None;
+    }
+    if count > 0 {
+        *text = serde_json::to_string(&parsed).ok()?;
+    }
+    Some(count)
+}
+
+// Match tool_media's array/content boundaries. A string inside the parsed
+// document is just text, never another opportunity to parse embedded JSON.
+fn redact_mcp_parts(r: &Redactor, part: &mut Value, found: &mut bool) -> usize {
+    match part {
+        Value::Array(parts) => parts.iter_mut().map(|v| redact_mcp_parts(r, v, found)).sum(),
+        Value::Object(fields) => {
+            let image = is_mcp_image(fields);
+            *found |= image;
+            fields
+                .iter_mut()
+                .map(|(key, value)| match key.as_str() {
+                    "type" if value.is_string() => 0,
+                    "mimeType" | "data" if image => 0,
+                    "content" => redact_mcp_parts(r, value, found),
+                    _ => redact_json_strings(r, value),
+                })
+                .sum()
+        }
+        _ => redact_string(r, part),
+    }
+}
+
 /// 单个内容块。thinking / redacted_thinking（带签名）、tool_use、image 等一律不碰。
 fn redact_block(r: &Redactor, block: &mut Value) -> usize {
     let Some(obj) = block.as_object_mut() else {
@@ -773,7 +1169,7 @@ fn redact_block(r: &Redactor, block: &mut Value) -> usize {
             obj.get_mut("text").map_or(0, |t| redact_string(r, t))
         }
         Some("tool_result") if r.tool_results => {
-            obj.get_mut("content").map_or(0, |c| redact_content(r, c))
+            obj.get_mut("content").map_or(0, |c| redact_tool_content(r, c))
         }
         _ => 0,
     }
@@ -802,12 +1198,9 @@ fn redact_responses_input(r: &Redactor, input: &mut Value) -> usize {
                     Some("compaction" | "compaction_summary" | "context_compaction") => {
                         redact_own_compaction_summary(r, obj)
                     }
-                    Some("function_call_output" | "custom_tool_call_output") if r.tool_results => {
-                        obj.get_mut("output").map_or(0, |o| redact_content(r, o))
-                    }
-                    // 工具搜索结果：结果文本跟随子开关，带出来的工具定义不碰
-                    Some("tool_search_output") if r.tool_results => {
-                        obj.get_mut("output").map_or(0, |o| redact_content(r, o))
+                    // 工具搜索结果也跟随子开关，带出来的工具定义不碰。
+                    Some(kind) if r.tool_results && is_call_output_item_type(kind) => {
+                        obj.get_mut("output").map_or(0, |o| redact_tool_content(r, o))
                     }
                     _ => 0,
                 }

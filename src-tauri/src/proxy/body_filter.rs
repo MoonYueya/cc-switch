@@ -84,13 +84,25 @@ pub fn filter_private_params_with_whitelist(mut body: Value, whitelist: &[String
 
 /// 当前递归位置属于哪一类名字空间。
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum FilterScope {
+pub(super) enum FilterScope {
     /// 普通对象：`_` 前缀视为网关私有字段。
     Normal,
     /// JSON Schema 的字段名表：名字由用户定义，不按私有字段过滤。
     SchemaNameMap,
     /// 工具调用的参数：是用户数据（`_id`、`_meta`、`__typename`……），原样透传。
     UserData,
+}
+
+impl FilterScope {
+    pub(super) fn for_field(key: &str, is_tool_use: bool, has_name: bool) -> Self {
+        if matches_schema_name_map(key) {
+            Self::SchemaNameMap
+        } else if is_tool_argument_key(key, is_tool_use, has_name) {
+            Self::UserData
+        } else {
+            Self::Normal
+        }
+    }
 }
 
 /// 递归过滤实现（支持白名单）
@@ -124,13 +136,7 @@ fn filter_recursive_with_whitelist(
                     }
                     false
                 } else {
-                    let child_scope = if matches_schema_name_map(key) {
-                        FilterScope::SchemaNameMap
-                    } else if is_tool_argument_key(key, is_tool_use, has_name) {
-                        FilterScope::UserData
-                    } else {
-                        FilterScope::Normal
-                    };
+                    let child_scope = FilterScope::for_field(key, is_tool_use, has_name);
                     filter_recursive_with_whitelist(val, child_scope, removed_keys, whitelist);
                     true
                 }

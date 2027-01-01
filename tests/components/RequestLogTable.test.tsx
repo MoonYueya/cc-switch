@@ -505,6 +505,61 @@ describe("RequestLogTable optional columns", () => {
     useRequestLogsMock.mockReset();
   });
 
+  it("separates unknown usage from measured zero, cached input and legacy rows", () => {
+    const data = [
+      { usageKnown: false, outputTokens: 400, cacheReadTokens: 20 },
+      { usageKnown: true, statusCode: 499 },
+      { usageKnown: true, inputTokens: 20, cacheReadTokens: 20 },
+      { usageKnown: null },
+      {},
+    ].map((fields, index) => ({
+      ...base,
+      appType: "codex",
+      requestId: `sample-${index}`,
+      model: `sample-${index}`,
+      outputTokens: 0,
+      latencyMs: 5000,
+      firstTokenMs: 1000,
+      statusCode: 200,
+      ...fields,
+    }));
+    useRequestLogsMock.mockReturnValue({
+      data: { data, total: data.length, page: 0, pageSize: 20 },
+      isLoading: false,
+    });
+    render(
+      <RequestLogTable
+        range={{ preset: "today" }}
+        appType="all"
+        refreshIntervalMs={0}
+        columns={allColumns}
+      />,
+    );
+    for (const { requestId } of data) {
+      screen.getByTitle(requestId).setAttribute("data-request", requestId);
+    }
+    const missing = cellsOf("sample-0");
+    for (const key of [
+      "freshInput",
+      "outputTokens",
+      "cacheReadTokens",
+      "logColumns.cacheWrite",
+      "logColumns.hitRate",
+      "cost",
+      "speed",
+    ]) {
+      expect(missing(`usage.${key}`)).toHaveTextContent("common.unknown");
+    }
+    for (const index of [1, 2, 3, 4]) {
+      const cell = cellsOf(`sample-${index}`);
+      expect(cell("usage.freshInput")).toHaveTextContent(/^0$/);
+      expect(cell("usage.outputTokens")).toHaveTextContent(/^0$/);
+      expect(cell("usage.cost")).not.toHaveTextContent("common.unknown");
+    }
+    expect(cellsOf("sample-1")("usage.statusCode")).toHaveTextContent("499");
+    expect(cellsOf("sample-2")("usage.cacheReadTokens")).toHaveTextContent("20");
+  });
+
   it("distinguishes unreported Antigravity stream usage from zero cost", () => {
     const id = "agy:s:1";
     useRequestLogsMock.mockReturnValue({

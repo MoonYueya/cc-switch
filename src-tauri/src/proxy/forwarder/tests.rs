@@ -672,7 +672,7 @@ async fn copilot_success_bookkeeping_preserves_actual_upstream_format() {
                 &provider,
                 &AppType::Codex,
                 false,
-                (response, None, Some("resolved-model".to_string())),
+                (response, None, Some("resolved-model".to_string()), Default::default()),
                 format,
             )
             .await;
@@ -2572,6 +2572,76 @@ async fn codex_copilot_capability_failure_tries_healthy_later_provider() {
     assert_eq!(forwarder.status.read().await.success_requests, 1);
 }
 
+#[tokio::test]
+#[serial_test::serial(large_responses)]
+async fn native_rules_require_proof_even_when_projection_would_not_change() {
+    let provider = test_provider_with_type(None);
+    let mut rules = NativeRules {
+        provider: &provider,
+        base_url: "https://example.invalid",
+        codex: true,
+        official: false,
+        compatibility: true,
+        keep_resolved_model: false,
+        strip_private: true,
+        responses_endpoint: true,
+    };
+    let mut body = json!({"model":"gpt-example", "store":false, "input":[
+        {"type":"function_call", "name":"lookup", "call_id":"a", "arguments":"{}"},
+        {"type":"function_call_output", "call_id":"a", "output":"x".repeat(32768)}
+    ]});
+    let mut extensions = Extensions::new();
+    assert!(ArgumentKeys::for_request(&extensions, false) == ArgumentKeys::Unchecked);
+    let upload = crate::proxy::large_responses::projected_upload(&body).await;
+    let mut projected = LargeUpload::attach(&mut extensions, upload);
+    let proof = ArgumentKeys::for_request(&extensions, false);
+    assert!(proof == ArgumentKeys::StrictlyUnique);
+    assert!(ArgumentKeys::for_request(&extensions, true) == ArgumentKeys::Unchecked);
+    assert_ne!(projected, body);
+    let before = projected.clone();
+    assert!(matches!(
+        rules.apply(&mut projected, true, ArgumentKeys::StrictlyUnique).unwrap(),
+        NativeResult::Ready { privacy_dirty: false }
+    ));
+    assert!(matches!(
+        rules.apply(&mut projected, true, ArgumentKeys::Unchecked).unwrap(),
+        NativeResult::NeedsOriginal
+    ));
+    rules.base_url = "https://api.deepseek.com";
+    assert!(matches!(
+        rules.apply(&mut projected, true, ArgumentKeys::StrictlyUnique).unwrap(),
+        NativeResult::NeedsOriginal
+    ));
+    assert_eq!(projected, before);
+    let mut alias = extensions.clone();
+    let mut original = LargeUpload::materialize(&mut extensions).await.unwrap();
+    assert!(LargeUpload::materialize(&mut alias).await.is_err());
+    assert!(extensions.get::<LargeUpload>().is_none());
+    assert!(ArgumentKeys::for_request(&extensions, false) == proof);
+    assert!(ArgumentKeys::for_request(&extensions, true) == ArgumentKeys::Unchecked);
+    assert!(matches!(
+        rules.apply(&mut original, false, proof).unwrap(),
+        NativeResult::Ready { privacy_dirty: false }
+    ));
+    assert_eq!(original, body);
+
+    rules.base_url = "https://example.invalid";
+    projected["tool_choice"] = json!("auto");
+    assert!(matches!(
+        rules.apply(&mut projected, true, ArgumentKeys::StrictlyUnique).unwrap(),
+        NativeResult::NeedsOriginal
+    ));
+    body["tool_choice"] = json!("auto");
+    body["input"][0]["arguments"] = json!(r#"{"x":1,"x":2}"#);
+    assert!(matches!(
+        rules.apply(&mut body, false, ArgumentKeys::Unchecked).unwrap(),
+        NativeResult::Ready { privacy_dirty: true }
+    ));
+    assert_eq!(body["input"][0]["arguments"], r#"{"x":2}"#);
+    assert!(body.get("tool_choice").is_none());
+    assert_eq!(body["input"][1]["output"].as_str().unwrap().len(), 32768);
+}
+
 #[test]
 fn native_responses_rewrites_call_id_less_outputs_for_non_xai_providers() {
     let provider = test_provider_with_type(None);
@@ -3013,6 +3083,40 @@ fn dynamic_endpoint_replacement_conditions() {
     }
 }
 
+#[test]
+fn large_responses_history_extensions_only_filter_native_third_party_posts() {
+    use http::Method;
+    let provider = test_provider_with_type(None);
+    let native = |p: &Provider, method: Method, endpoint: &str| {
+        should_filter_codex_history_extensions(
+            &AppType::Codex, &method, endpoint, p, false, false, false,
+        )
+    };
+    assert!(native(&provider, Method::POST, "/responses?beta=true"));
+    assert!(native(&provider, Method::POST, "/v1/responses"));
+    assert!(!native(&provider, Method::GET, "/responses"));
+    assert!(!native(&provider, Method::POST, "/responses/compact?beta=true"));
+    assert!(!native(&provider, Method::POST, "/v1/responses/compact"));
+    for kind in ["xai_oauth", "codex_oauth", "github_copilot"] {
+        let managed = test_provider_with_type(Some(kind));
+        assert!(!native(&managed, Method::POST, "/responses"));
+    }
+    let mut official = test_provider_with_type(None);
+    official.id = crate::database::CODEX_OFFICIAL_PROVIDER_ID.into();
+    official.category = Some("official".into());
+    assert!(!native(&official, Method::POST, "/responses"));
+    for (app, chat, anthropic, gemini) in [
+        (AppType::GrokBuild, false, false, false),
+        (AppType::Codex, true, false, false),
+        (AppType::Codex, false, true, false),
+        (AppType::Codex, false, false, true),
+    ] {
+        assert!(!should_filter_codex_history_extensions(
+            &app, &Method::POST, "/responses", &provider, chat, anthropic, gemini,
+        ));
+    }
+}
+
 // ===== P3: forwarder 层 media 开关回归测试 =====
 // 验证 gate 在 forwarder 这一层的"接线"，而非 media_sanitizer 纯函数本身。
 
@@ -3026,6 +3130,40 @@ fn provider_with_settings(settings_config: Value) -> Provider {
     let mut p = test_provider_with_type(Some("anthropic"));
     p.settings_config = settings_config;
     p
+}
+
+#[test]
+fn large_responses_projected_media_check_requires_an_active_image_policy() {
+    let mut fwd = forwarder_with_rectifier(RectifierConfig::default());
+    let bare = provider_with_settings(json!({}));
+    let declared = provider_with_settings(json!({"models":[
+        {"id":"qwen3-coder-plus", "supportsImage":true},
+        {"id":"custom", "supportsImage":false}
+    ]}));
+    let mut projected = json!({
+        "model":"qwen3-coder-plus",
+        "input":[{"type":"function_call_output", "call_id":"c", "output":"x".repeat(257)}]
+    });
+    assert!(fwd.projection_needs_media_check(&projected, &bare));
+    assert!(!fwd.projection_needs_media_check(&projected, &declared));
+    fwd.rectifier_config.request_media_heuristic = false;
+    assert!(!fwd.projection_needs_media_check(&projected, &bare));
+    projected["model"] = json!("custom");
+    assert!(!fwd.projection_needs_media_check(&projected, &bare));
+    assert!(fwd.projection_needs_media_check(&projected, &declared));
+    fwd.rectifier_config.request_media_fallback = false;
+    assert!(!fwd.projection_needs_media_check(&projected, &declared));
+    fwd.rectifier_config.request_media_fallback = true;
+    fwd.rectifier_config.enabled = false;
+    assert!(!fwd.projection_needs_media_check(&projected, &declared));
+
+    // A short result or a long user message cannot hide a scalar tool image.
+    fwd.rectifier_config.enabled = true;
+    projected["input"][0]["output"] = json!("ok");
+    projected["input"].as_array_mut().unwrap().push(json!({
+        "role":"user", "content":"x".repeat(257)
+    }));
+    assert!(!fwd.projection_needs_media_check(&projected, &declared));
 }
 
 fn body_with_image(model: &str) -> Value {
@@ -3592,6 +3730,60 @@ mod codex_stack {
                 instructions.starts_with("我的密码是 ["),
                 "{api_format}: {sent}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn large_responses_native_override_does_not_rescan_client_or_patch_text() {
+        let upstream = upstream().await;
+        let mut target = provider(&upstream, "openai_responses");
+        target.meta.as_mut().unwrap().local_proxy_request_overrides = Some(LocalProxyRequestOverrides {
+            headers: Default::default(),
+            body: Some(json!({"instructions":"192.0.2.2", "future":{"added":"192.0.2.3"}})),
+        });
+        let config = serde_json::from_value(json!({
+            "enabled":true,
+            "customRules":[{"id":"second", "pattern":"[IP]", "replacement":"SECOND"}]
+        })).unwrap();
+        let seen = send(
+            &forwarder(false).privacy_filter(config),
+            &upstream,
+            target,
+            "/responses",
+            json!({"model":"listed", "input":"192.0.2.1", "future":{"original":"[IP]"}}),
+        ).await;
+        assert_eq!(seen.body["input"], "[IP]");
+        assert_eq!(seen.body["instructions"], "[IP]");
+        assert_eq!(seen.body["future"]["added"], "[IP]");
+        assert_eq!(seen.body["future"]["original"], "SECOND");
+    }
+
+    #[tokio::test]
+    async fn large_responses_integration_native_replay_does_not_rescan_tool_results() {
+        use crate::proxy::providers::codex_compaction::encode_compaction_summary;
+        let upstream = upstream().await;
+        for (enabled, expected) in [(false, "192.0.2.7"), (true, "[IP]")] {
+            let config = serde_json::from_value(json!({
+                "enabled":true, "filterToolResults":enabled,
+                "customRules":[{"id":"second", "pattern":"[IP]", "replacement":"SECOND"}]
+            })).unwrap();
+            let seen = send(
+                &forwarder(false).privacy_filter(config),
+                &upstream,
+                provider(&upstream, "openai_responses"),
+                "/responses",
+                json!({"model":"listed", "input":[
+                    {"type":"compaction", "encrypted_content":encode_compaction_summary("saved 192.0.2.8")},
+                    {"role":"user", "content":[{"type":"tool_result", "tool_use_id":"t",
+                        "content":[{"type":"text", "text":"192.0.2.7"}]}]},
+                    {"type":"function_call_output", "call_id":"c", "output":"192.0.2.7"}
+                ]}),
+            ).await;
+            let items = &seen.body["input"];
+            assert_eq!(items[0]["type"], "message");
+            assert!(!items[0]["content"][0]["text"].as_str().unwrap().contains("192.0.2.8"));
+            assert_eq!(items[1]["content"][0]["content"][0]["text"], expected);
+            assert_eq!(items[2]["output"], expected);
         }
     }
 

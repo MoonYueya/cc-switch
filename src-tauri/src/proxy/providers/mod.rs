@@ -106,6 +106,7 @@ pub use codex::{
 };
 pub(crate) use codex::{
     codex_configuration_update_effort, has_explicit_codex_third_party_upstream,
+    CODEX_PRIVATE_INCLUDE_MARKERS,
 };
 pub use gemini::GeminiAdapter;
 

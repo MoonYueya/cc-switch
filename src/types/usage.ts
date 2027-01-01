@@ -14,6 +14,8 @@ export interface RequestLog {
   /** 写入时实际用于计价的模型名；路由接管 + request 计价模式下可能与 model 不同 */
   pricingModel?: string;
   costMultiplier: string;
+  /** false 表示未取得完整用量；true 包括实测零值。旧记录可能没有标记。 */
+  usageKnown?: boolean | null;
   inputTokens: number;
   freshInputTokens: number;
   outputTokens: number;
@@ -355,8 +357,9 @@ export function hasUsageTokens(log: UsageCostLog): boolean {
   );
 }
 
-/** agy 的 Gemini 流可能在收到用量前中断。会话补齐计数前不把占位值显示成免费。 */
-export function isAgyUsagePending(log: RequestLog): boolean {
+export function isUsageUnknown(log: RequestLog): boolean {
+  if (log.usageKnown != null) return !log.usageKnown;
+  // 未标记的旧记录只沿用 agy 流等待会话补齐计数的规则。
   return (
     log.appType === "agy" &&
     log.isStreaming &&

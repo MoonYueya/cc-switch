@@ -23,7 +23,7 @@ pub fn map_proxy_error_to_status(error: &ProxyError) -> u16 {
     match error {
         // 服务状态错误：与 IntoResponse 保持一致
         ProxyError::AlreadyRunning => 409,
-        ProxyError::NotRunning => 503,
+        ProxyError::NotRunning | ProxyError::LargeBodyBusy => 503,
 
         // 上游错误：使用实际状态码
         ProxyError::UpstreamError { status, .. } => *status,

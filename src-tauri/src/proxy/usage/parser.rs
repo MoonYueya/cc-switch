@@ -311,22 +311,45 @@ impl TokenUsage {
 
     /// 从 Codex API 非流式响应解析
     pub fn from_codex_response(body: &Value) -> Option<Self> {
-        let usage = body.get("usage");
-        if usage.is_none() {
-            log::debug!(
-                "[Codex] 响应中没有 usage 字段，body keys: {:?}",
-                body.as_object().map(|o| o.keys().collect::<Vec<_>>())
-            );
+        let usage = body.get("usage")?;
+        let input_tokens = u32::try_from(usage.get("input_tokens")?.as_u64()?).ok()?;
+        let output_tokens = u32::try_from(usage.get("output_tokens")?.as_u64()?).ok()?;
+
+        // Reject contradictory Responses counters before cache discounts or billing.
+        // Missing optional details are normal; malformed ones are not measured zero.
+        let total = u64::from(input_tokens) + u64::from(output_tokens);
+        if usage.get("total_tokens").filter(|v| !v.is_null()).is_some_and(|v| v.as_u64() != Some(total)) {
             return None;
         }
-        let usage = usage?;
-
-        let input_tokens = usage.get("input_tokens").and_then(|v| v.as_u64());
-        let output_tokens = usage.get("output_tokens").and_then(|v| v.as_u64());
-
-        if input_tokens.is_none() || output_tokens.is_none() {
-            log::debug!("[Codex] usage 字段缺少 input_tokens 或 output_tokens，usage: {usage:?}");
-            return None;
+        for key in ["input_tokens_details", "prompt_tokens_details", "output_tokens_details"] {
+            if usage.get(key).is_some_and(|v| !v.is_null() && !v.is_object()) {
+                return None;
+            }
+        }
+        // Unlike Chat compatibility fallbacks, zero is evidence in Responses.
+        let mut cache = None;
+        for value in [
+            usage.get("cache_read_input_tokens"),
+            usage.get("cached_tokens"),
+            usage.get("cachedInputTokens"),
+            usage.get("prompt_cache_hit_tokens"),
+            usage.pointer("/input_tokens_details/cached_tokens"),
+            usage.pointer("/prompt_tokens_details/cached_tokens"),
+        ].into_iter().flatten() {
+            let count = u32::try_from(value.as_u64()?).ok()?;
+            if count > input_tokens || cache.is_some_and(|previous| previous != count) {
+                return None;
+            }
+            cache = Some(count);
+        }
+        let cached_tokens = cache.unwrap_or(0);
+        if let Some(value) = usage.pointer("/output_tokens_details/reasoning_tokens")
+            .filter(|v| !v.is_null())
+            .or_else(|| usage.get("reasoning_tokens").filter(|v| !v.is_null()))
+        {
+            if value.as_u64()? > u64::from(output_tokens) {
+                return None;
+            }
         }
 
         // 提取响应中的模型名称
@@ -335,12 +358,11 @@ impl TokenUsage {
             .and_then(|v| v.as_str())
             .map(|s| s.to_string());
 
-        let cached_tokens = openai_cache_read_tokens(usage);
         let cache_write_tokens = openai_cache_write_tokens(usage);
 
         Some(Self {
-            input_tokens: input_tokens? as u32,
-            output_tokens: output_tokens? as u32,
+            input_tokens,
+            output_tokens,
             cache_read_tokens: cached_tokens,
             cache_creation_tokens: cache_write_tokens,
             cache_creation_1h_tokens: 0,
@@ -370,7 +392,7 @@ impl TokenUsage {
             // 使用非调整版本，记录原始 input_tokens
             Self::from_codex_response(body)
         } else {
-            log::debug!("[Codex] 无法识别响应格式，usage: {usage:?}");
+            log::debug!("[Codex] 无法识别响应格式");
             None
         }
     }
@@ -386,9 +408,10 @@ impl TokenUsage {
                     event_type,
                     "response.completed" | "response.incomplete" | "response.failed"
                 ) {
-                    if let Some(response) = event.get("response") {
-                        log::debug!("[Codex] 找到 {event_type} 事件");
-                        return Self::from_codex_response_auto(response);
+                    // An empty or damaged terminal is not evidence of zero usage.
+                    // Keep scanning, but never sum repeated terminal snapshots.
+                    if let Some(usage) = event.get("response").and_then(Self::from_codex_response_auto) {
+                        return Some(usage);
                     }
                 }
             }
@@ -401,7 +424,8 @@ impl TokenUsage {
         if let Some(usage) = events
             .iter()
             .rev()
-            .filter(|event| event.pointer("/usage/input_tokens").is_some())
+            .filter(|event| matches!(event.get("type").and_then(Value::as_str),
+                Some("image_generation.completed" | "image_edit.completed")))
             .find_map(Self::from_codex_response)
         {
             log::debug!("[Codex] 找到顶层 usage.input_tokens 事件");
@@ -435,8 +459,8 @@ impl TokenUsage {
             .map(|s| s.to_string());
 
         Some(Self {
-            input_tokens: prompt_tokens as u32,
-            output_tokens: completion_tokens as u32,
+            input_tokens: u32::try_from(prompt_tokens).ok()?,
+            output_tokens: u32::try_from(completion_tokens).ok()?,
             cache_read_tokens: cached_tokens,
             cache_creation_tokens: cache_write_tokens,
             cache_creation_1h_tokens: 0,
@@ -450,10 +474,17 @@ impl TokenUsage {
         log::debug!("[Codex] 解析 OpenAI 流式事件，共 {} 个事件", events.len());
         // OpenAI 流式响应在最后一个 chunk 中包含 usage
         for event in events.iter().rev() {
+            if event.get("type").and_then(Value::as_str).is_some_and(|kind| {
+                kind.starts_with("response.") || kind.starts_with("image_generation.")
+                    || kind.starts_with("image_edit.")
+            }) {
+                continue;
+            }
             if let Some(usage) = event.get("usage") {
                 if !usage.is_null() {
-                    log::debug!("[Codex] 找到 usage: {usage:?}");
-                    let mut parsed = Self::from_openai_response(event)?;
+                    let Some(mut parsed) = Self::from_openai_response(event) else {
+                        continue;
+                    };
                     if parsed.message_id.is_none() {
                         parsed.message_id =
                             events.iter().find_map(|chunk| response_id(chunk, "id"));
@@ -1347,6 +1378,46 @@ mod tests {
         assert_eq!(usage.output_tokens, 500);
         assert_eq!(usage.cache_read_tokens, 300);
         assert_eq!(usage.model, Some("o3".to_string()));
+    }
+
+    #[test]
+    fn codex_usage_ignores_nonterminal_top_level_counters() {
+        for kind in ["response.in_progress", "response.created", "image_generation.partial_image"] {
+            for usage in [json!({"input_tokens":1,"output_tokens":2}), json!({"prompt_tokens":1,"completion_tokens":2})] {
+                let event = json!({"type":kind,"usage":usage});
+                assert!(TokenUsage::from_codex_stream_events_auto(&[event]).is_none(), "{kind}");
+            }
+        }
+    }
+
+    #[test]
+    fn codex_usage_requires_consistent_cache_aliases() {
+        for path in [
+            "/cache_read_input_tokens", "/cached_tokens", "/cachedInputTokens",
+            "/input_tokens_details/cached_tokens", "/prompt_tokens_details/cached_tokens",
+            "/prompt_cache_hit_tokens",
+        ] {
+            let mut usage = json!({"input_tokens":10,"output_tokens":2,"cache_read_input_tokens":3,
+                "cached_tokens":3,"cachedInputTokens":3,"prompt_cache_hit_tokens":3,
+                "input_tokens_details":{"cached_tokens":3},"prompt_tokens_details":{"cached_tokens":3}});
+            for bad in [json!(0), json!(1), json!(11), json!(null), json!("3"), json!(false)] {
+                *usage.pointer_mut(path).unwrap() = bad;
+                assert!(TokenUsage::from_codex_response_auto(&json!({"usage":usage})).is_none(), "{usage}");
+            }
+            let mut single = json!({"input_tokens":10,"output_tokens":2,"input_tokens_details":{},"prompt_tokens_details":{}});
+            let (parent, field) = path.rsplit_once('/').unwrap();
+            single.pointer_mut(parent).unwrap()[field] = json!(10);
+            assert_eq!(TokenUsage::from_codex_response_auto(&json!({"usage":single})).unwrap().cache_read_tokens, 10);
+        }
+    }
+
+    #[test]
+    fn codex_usage_checks_cache_alias_before_narrowing() {
+        for cached in [json!(2), json!(4294967297u64), json!(-1), json!("1")] {
+            let body = json!({"usage":{"input_tokens":1,"output_tokens":2,
+                "cache_read_input_tokens":cached,"input_tokens_details":{"cached_tokens":1}}});
+            assert!(TokenUsage::from_codex_response_auto(&body).is_none(), "{cached}");
+        }
     }
 
     #[test]

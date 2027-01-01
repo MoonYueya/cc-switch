@@ -56,6 +56,50 @@ const renderWith = (request: RequestLog) => {
 };
 
 describe("RequestDetailPanel", () => {
+  it.each([0, 1_512])(
+    "hides unknown usage, cost and speed but retains timing (output=%i)",
+    (outputTokens) => {
+      renderWith(
+        log({
+          appType: "codex",
+          usageKnown: false,
+          inputTokens: 0,
+          freshInputTokens: 0,
+          cacheReadTokens: 0,
+          cacheCreationTokens: 0,
+          outputTokens,
+          totalCostUsd: "0",
+        }),
+      );
+      expect(screen.getAllByText("common.unknown")).toHaveLength(3);
+      expect(screen.queryByText("usage.freshInput")).not.toBeInTheDocument();
+      expect(screen.queryByText(/usage.speedValue/)).not.toBeInTheDocument();
+      expect(screen.getByText("26.4s")).toBeInTheDocument();
+    },
+  );
+
+  it("honors explicit zero even for streams with a legacy pending heuristic", () => {
+    renderWith(
+      log({
+        appType: "agy",
+        requestId: "agy:zero",
+        usageKnown: true,
+        inputTokens: 0,
+        freshInputTokens: 0,
+        outputTokens: 0,
+        cacheReadTokens: 0,
+        cacheCreationTokens: 0,
+        inputCostUsd: "0",
+        outputCostUsd: "0",
+        cacheReadCostUsd: "0",
+        cacheCreationCostUsd: "0",
+        totalCostUsd: "0",
+      }),
+    );
+    expect(screen.queryByText("common.unknown")).not.toBeInTheDocument();
+    expect(screen.getAllByText("0").length).toBeGreaterThanOrEqual(4);
+  });
+
   it("shows the stream error without presenting absent usage as free", () => {
     renderWith(
       log({

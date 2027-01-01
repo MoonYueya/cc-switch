@@ -253,35 +253,13 @@ fn collect_response_tool(
                 });
             }
             Some("namespace") => {
-                let Some(namespace) =
-                    normalize_tool_namespace(tool.get("name").and_then(|v| v.as_str()))
-                else {
-                    return;
-                };
-                let Some(children) = tool
-                    .get("tools")
-                    .or_else(|| tool.get("children"))
-                    .and_then(|v| v.as_array())
-                else {
-                    return;
-                };
-
-                for child in children {
-                    // Responses Lite 把顶层工具都装进 `functions`，Code Mode 的 `exec` 和
-                    // `apply_patch` 是其中的 custom 子项（#7565）。
-                    let is_custom = match child.get("type").and_then(|v| v.as_str()) {
-                        Some("function") => false,
-                        Some("custom") => true,
-                        _ => continue,
-                    };
-                    let Some(name) = responses_tool_name(child) else {
-                        continue;
-                    };
-                    let ns = Some(namespace.clone());
+                for (namespace, child, name, is_custom) in namespace_members(tool) {
+                    let name = name.to_owned();
+                    let ns = Some(namespace.to_owned());
                     if !seen_identities.insert((ns.clone(), name.clone())) {
                         continue;
                     }
-                    let preferred_chat_name = flatten_namespace_tool_name(&namespace, &name);
+                    let preferred_chat_name = flatten_namespace_tool_name(namespace, &name);
                     out.push(PendingCodexTool {
                         namespace: ns,
                         name,
@@ -467,23 +445,31 @@ impl CodexToolContext {
 }
 
 pub(crate) fn build_codex_tool_context_from_request(body: &Value) -> CodexToolContext {
-    let mut context = CodexToolContext::default();
+    build_responses_tool_context(body, true)
+}
+
+/// Capture the trigger before the outbound rewrite consumes it. Only requests
+/// that may change protocols need the Chat schemas and history declarations.
+pub(crate) fn build_responses_tool_context(
+    body: &Value,
+    include_chat_tools: bool,
+) -> CodexToolContext {
+    let mut context = CodexToolContext {
+        compaction_request: codex_compaction::is_compaction_request(body),
+        ..Default::default()
+    };
+    if !include_chat_tools {
+        return context;
+    }
+
     let mut seen_identities: HashSet<(Option<String>, String)> = HashSet::new();
     let mut pending: Vec<PendingCodexTool> = Vec::new();
 
-    if let Some(tools) = body.get("tools").and_then(|v| v.as_array()) {
-        for tool in tools {
-            collect_response_tool(tool, &mut seen_identities, &mut pending);
-        }
-    }
-
-    if let Some(input) = body.get("input") {
-        collect_input_declared_tools(input, &mut seen_identities, &mut pending);
+    for tool in declared_tools(body) {
+        collect_response_tool(tool, &mut seen_identities, &mut pending);
     }
 
     context.register_pending_tools(pending);
-    context.compaction_request = codex_compaction::is_compaction_request(body);
-
     context
 }
 
@@ -503,6 +489,7 @@ pub fn responses_to_chat_completions_with_reasoning(
 ) -> Result<Value, ProxyError> {
     sync_codex_configuration_update_effort(&mut body);
     let mut result = json!({});
+    validate_namespace_expansion(&body)?;
     let tool_context = build_codex_tool_context_from_request(&body);
     let model = body.get("model").and_then(Value::as_str).unwrap_or("");
 
@@ -2160,27 +2147,71 @@ fn responses_input_file_to_chat_file(part: &Value) -> Option<Value> {
 /// Only direct `input[]` items are scanned: the carriers live at the top
 /// level of the request input, and a structured tool output that merely
 /// contains this shape must not inject tools (#6159's direct-item scan).
-fn collect_input_declared_tools(
-    input: &Value,
-    seen_identities: &mut HashSet<(Option<String>, String)>,
-    out: &mut Vec<PendingCodexTool>,
-) {
-    let Some(items) = input.as_array() else {
-        return;
-    };
-    for item in items {
-        let declares_tools = matches!(
-            item.get("type").and_then(|v| v.as_str()),
-            Some("tool_search_output" | "additional_tools")
-        );
-        if declares_tools {
-            if let Some(tools) = item.get("tools").and_then(|v| v.as_array()) {
-                for tool in tools {
-                    collect_response_tool(tool, seen_identities, out);
-                }
-            }
+fn declared_tools(body: &Value) -> impl Iterator<Item = &Value> {
+    let history = body
+        .get("input")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(super::codex_compaction::input_item_tools)
+        .flatten();
+    body.get("tools")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .chain(history)
+}
+
+pub(crate) fn validate_namespace_expansion(body: &Value) -> Result<(), ProxyError> {
+    validate_namespace_budget(body, super::transform_codex_responses_namespace::NAMESPACE_BUDGET)
+}
+
+fn validate_namespace_budget(body: &Value, mut remaining: usize) -> Result<(), ProxyError> {
+    for tool in declared_tools(body) {
+        if tool.get("type").and_then(Value::as_str) != Some("namespace") {
+            continue;
+        }
+        for (namespace, _, name, _) in namespace_members(tool) {
+            super::transform_codex_responses_namespace::charge_namespace(
+                &mut remaining,
+                namespace.len(),
+                name.len(),
+            )?;
         }
     }
+    Ok(())
+}
+
+fn namespace_members(tool: &Value) -> impl Iterator<Item = (&str, &Value, &str, bool)> {
+    let namespace = tool.get("name").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+    tool.get("tools")
+        .or_else(|| tool.get("children"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(move |child| {
+            // Responses Lite also wraps Code Mode's custom tools (#7565).
+            let is_custom = match child.get("type")?.as_str()? {
+                "function" => false,
+                "custom" => true,
+                _ => return None,
+            };
+            Some((namespace?, child, borrowed_tool_name(child)?, is_custom))
+        })
+}
+
+#[cfg(test)]
+#[test]
+fn namespace_budget_includes_repeated_history_declarations() {
+    let declaration = json!({"type":"namespace", "name":"fs", "children":[
+        {"type":"custom", "function":{"name":"read"}}
+    ]});
+    let body = json!({"input":[
+        {"type":"additional_tools", "tools":[declaration]},
+        {"type":"tool_search_output", "tools":[declaration]}
+    ]});
+    assert!(validate_namespace_budget(&body, 267).is_err());
+    assert!(validate_namespace_budget(&body, 268).is_ok());
 }
 
 pub(crate) fn flatten_namespace_tool_name(namespace: &str, name: &str) -> String {
@@ -2203,13 +2234,16 @@ pub(crate) fn flatten_namespace_tool_name(namespace: &str, name: &str) -> String
 }
 
 fn responses_tool_name(tool: &Value) -> Option<String> {
+    borrowed_tool_name(tool).map(str::to_owned)
+}
+
+fn borrowed_tool_name(tool: &Value) -> Option<&str> {
     tool.get("function")
         .and_then(|function| function.get("name"))
         .or_else(|| tool.get("name"))
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|value| !value.is_empty())
-        .map(ToString::to_string)
 }
 
 fn responses_custom_tool_description(tool: &Value) -> String {

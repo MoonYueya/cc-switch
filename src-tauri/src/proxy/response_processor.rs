@@ -302,7 +302,7 @@ pub async fn handle_non_streaming(
                     ctx,
                     super::usage::codex_pricing::response_speed(&json_value)
                         .unwrap_or(ctx.requested_speed),
-                    usage,
+                    Some(usage),
                     &model,
                     &ctx.request_model,
                     status.as_u16(),
@@ -320,7 +320,7 @@ pub async fn handle_non_streaming(
                     state,
                     ctx,
                     super::usage::codex_pricing::SpeedTier::Standard,
-                    TokenUsage::default(),
+                    None,
                     &model,
                     &ctx.request_model,
                     status.as_u16(),
@@ -341,7 +341,7 @@ pub async fn handle_non_streaming(
                 state,
                 ctx,
                 super::usage::codex_pricing::SpeedTier::Standard,
-                TokenUsage::default(),
+                None,
                 ctx.outbound_model.as_deref().unwrap_or(&ctx.request_model),
                 &ctx.request_model,
                 status.as_u16(),
@@ -618,12 +618,13 @@ impl SseUsageCollector {
 
     /// 完成收集并触发回调
     pub async fn finish(&self) {
-        if self.inner.finished.swap(true, Ordering::SeqCst) {
-            return;
-        }
-
         let collected = {
             let mut guard = self.inner.events.lock().await;
+            // Do not claim completion before the last cancellation point: a drop
+            // while waiting on the lock must still be able to finish the stream.
+            if self.inner.finished.swap(true, Ordering::SeqCst) {
+                return;
+            }
             std::mem::take(&mut *guard)
         };
         if collected.dropped > 0 {
@@ -871,11 +872,12 @@ pub(crate) fn create_usage_collector(
                     let early = ended_early.as_ref().is_some_and(|s| s.ended_early());
                     early.then(|| (502, "SSE ended without finishReason".to_string()))
                 });
-            let usage = stream_parser(&events).unwrap_or_default();
+            let usage = stream_parser(&events);
             // Gemini CLI session logs are matched to proxy rows by tokens, and only to
             // successful ones: a row with usage must stay a success or it is counted twice.
-            let stream_error =
-                stream_error.filter(|_| app_type_str == "agy" || !usage.has_billable_tokens());
+            let stream_error = stream_error.filter(|_| {
+                app_type_str == "agy" || !usage.as_ref().is_some_and(TokenUsage::has_billable_tokens)
+            });
             let model = model_extractor(&events, &fallback_model);
             let latency_ms = start_time.elapsed().as_millis() as u64;
             let state = state.clone();
@@ -919,7 +921,7 @@ fn spawn_log_usage(
     state: &ProxyState,
     ctx: &RequestContext,
     speed: super::usage::codex_pricing::SpeedTier,
-    usage: TokenUsage,
+    usage: Option<TokenUsage>,
     model: &str,
     request_model: &str,
     status_code: u16,
@@ -997,7 +999,7 @@ async fn log_usage_internal(
     request_model: &str,
     outbound_model: &str,
     reasoning_effort: Option<&str>,
-    usage: TokenUsage,
+    usage: impl Into<Option<TokenUsage>>,
     latency_ms: u64,
     first_token_ms: Option<u64>,
     is_streaming: bool,
@@ -1007,6 +1009,12 @@ async fn log_usage_internal(
     stream_error: Option<(u16, String)>,
 ) {
     use super::usage::logger::UsageLogger;
+
+    // Only native Codex reports the availability of a complete pair. Other parsers
+    // may synthesize counters; leave their provenance unmarked.
+    let usage = usage.into();
+    let usage_known = (app_type == "codex").then_some(usage.is_some());
+    let usage = usage.unwrap_or_default();
 
     // Keep labelled agy streams visible even when the usage trailer never arrives.
     // The session importer can fill the same step later. Unlabelled successes
@@ -1047,6 +1055,7 @@ async fn log_usage_internal(
         let logger = UsageLogger::new(&db)
             .with_reasoning_effort(reasoning_effort.as_deref())
             .with_speed(speed)
+            .with_usage_known(usage_known)
             .with_stream_error(stream_error);
         let pricing_model_source = logger.resolve_pricing_model_source(&app_type);
         let pricing_model = if pricing_model_source == PRICING_SOURCE_REQUEST {
@@ -1305,9 +1314,10 @@ async fn inspect_sse_event_block(
     collector: &Option<SseUsageCollector>,
     terminal_hook: &mut Option<crate::proxy::hyper_client::SuccessTerminalHook>,
     terminal_tracker: &mut SuccessTerminalTracker,
-) {
+    complete_frame: bool,
+) -> Option<crate::proxy::hyper_client::SuccessTerminalHook> {
     if event_text.trim().is_empty() {
-        return;
+        return None;
     }
     let lines = super::sse::split_sse_lines(event_text);
     let event_name = lines.iter().find_map(|line| strip_sse_field(line, "event"));
@@ -1315,17 +1325,6 @@ async fn inspect_sse_event_block(
         .iter()
         .filter_map(|line| strip_sse_field(line, "data"))
         .collect();
-    if terminal_hook.is_some() {
-        let event_data = data_lines.join("\n");
-        if terminal_tracker.observe(event_name, &event_data) {
-            if let Some(hook) = terminal_hook.take() {
-                hook().await;
-            }
-        }
-    }
-    if data_lines.is_empty() {
-        return;
-    }
     let joined_owned;
     let data: &str = if data_lines.len() == 1 {
         data_lines[0]
@@ -1333,26 +1332,63 @@ async fn inspect_sse_event_block(
         joined_owned = data_lines.join("\n");
         &joined_owned
     };
-    if let Some(c) = collector {
+    // Commit usage before an async terminal hook or a downstream yield can be cancelled.
+    if let Some(c) = collector.as_ref().filter(|_| !data_lines.is_empty()) {
         c.observe_data(event_name, data);
-    }
-    if data.trim() != "[DONE]" {
-        let collected = match collector {
-            Some(c) if c.should_collect(data) => match serde_json::from_str::<Value>(data) {
-                Ok(json_value) => {
-                    c.push(json_value).await;
-                    true
+        if data.trim() != "[DONE]" && c.should_collect(data) {
+            if let Ok(mut value) = serde_json::from_str::<Value>(data) {
+                if let Some(obj) = value.as_object_mut() {
+                    let kind = obj.get("type").and_then(Value::as_str).or(event_name);
+                    if let Some(kind) = kind.filter(|kind| {
+                        kind.starts_with("response.") || kind.starts_with("image_generation.")
+                            || kind.starts_with("image_edit.")
+                    }) {
+                        // EOF alone cannot commit an unterminated Responses/Images frame.
+                        if !complete_frame {
+                            return None;
+                        }
+                        let terminal = matches!(kind, "response.completed" | "response.incomplete" | "response.failed");
+                        if !obj.contains_key("type") {
+                            obj.insert("type".into(), Value::String(kind.to_owned()));
+                        }
+                        // Keep usage, tier and identifiers, not an entire generated response.
+                        if terminal {
+                            if let Some(response) = obj.get_mut("response").and_then(Value::as_object_mut) {
+                                response.remove("output");
+                            }
+                        }
+                    }
                 }
-                Err(_) => false,
-            },
-            _ => false,
-        };
-        log::trace!(
-            "[{tag}] <<< SSE data: bytes={}, usage_collected={collected} (content omitted)",
-            data.len()
-        );
-    } else {
-        log::debug!("[{tag}] <<< SSE: [DONE]");
+                c.push(value).await;
+                log::trace!("[{tag}] SSE usage event collected, bytes={}", data.len());
+            }
+        }
+    }
+    if terminal_hook.is_some() && terminal_tracker.observe(event_name, data) {
+        return terminal_hook.take();
+    }
+    None
+}
+
+async fn inspect_passthrough_chunk(
+    tag: &'static str,
+    sse: &mut SseBuffer,
+    collector: &Option<SseUsageCollector>,
+    terminal_hook: &mut Option<crate::proxy::hyper_client::SuccessTerminalHook>,
+    terminal_tracker: &mut SuccessTerminalTracker,
+) {
+    // Reserve the first success in wire order, but collect every complete frame
+    // already received before a cancellable hook. Never poll for another chunk.
+    let mut pending_hook = None;
+    while let Some(block) = sse.next_block() {
+        if let Some(hook) = inspect_sse_event_block(
+            tag, block, collector, terminal_hook, terminal_tracker, true,
+        ).await {
+            pending_hook = Some(hook);
+        }
+    }
+    if let Some(hook) = pending_hook {
+        hook().await;
     }
 }
 
@@ -1409,13 +1445,15 @@ fn create_logged_passthrough_stream_with_max_pending_bytes(
     force_response_model: Option<String>,
     max_pending_sse_bytes: usize,
 ) -> impl Stream<Item = Result<Bytes, std::io::Error>> + Send {
+    // Arm before the first poll so an abandoned response also gets an unknown row.
+    let finish_guard = usage_collector.clone().map(SseUsageFinishGuard::new);
     async_stream::stream! {
         let _conn_guard = connection_guard;
         let mut sse = SseBuffer::with_max_pending_bytes(max_pending_sse_bytes);
         let mut collector = usage_collector;
         let mut terminal_hook = terminal_hook;
         let mut terminal_tracker = SuccessTerminalTracker::default();
-        let mut finish_guard = collector.clone().map(SseUsageFinishGuard::new);
+        let mut finish_guard = finish_guard;
         let force_model = force_response_model
             .map(|m| m.trim().to_string())
             .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("unknown"));
@@ -1485,14 +1523,11 @@ fn create_logged_passthrough_stream_with_max_pending_bytes(
                         }
                         while let Some(block) = sse.next_block() {
                             let event_text = block.to_string();
-                            inspect_sse_event_block(
-                                tag,
-                                &event_text,
-                                &collector,
-                                &mut terminal_hook,
-                                &mut terminal_tracker,
-                            )
-                            .await;
+                            if let Some(hook) = inspect_sse_event_block(
+                                tag, &event_text, &collector, &mut terminal_hook, &mut terminal_tracker, true,
+                            ).await {
+                                hook().await;
+                            }
                             let is_message_start =
                                 super::sse::split_sse_lines(&event_text)
                                     .iter()
@@ -1521,17 +1556,9 @@ fn create_logged_passthrough_stream_with_max_pending_bytes(
                                             "[{tag}] SSE inspection buffer exceeded {max_pending_sse_bytes} bytes; skipping oversized event(s) and resuming at next delimiter"
                                         );
                                     }
-                                    while let Some(block) = sse.next_block() {
-                                        let event_text = block.to_string();
-                                        inspect_sse_event_block(
-                                            tag,
-                                            &event_text,
-                                            &collector,
-                                            &mut terminal_hook,
-                                            &mut terminal_tracker,
-                                        )
-                                        .await;
-                                    }
+                                    inspect_passthrough_chunk(
+                                        tag, &mut sse, &collector, &mut terminal_hook, &mut terminal_tracker,
+                                    ).await;
                                 }
                                 yield Ok(Bytes::from(remainder));
                             }
@@ -1547,17 +1574,9 @@ fn create_logged_passthrough_stream_with_max_pending_bytes(
                             }
 
                             // 尝试解析并记录完整的 SSE 事件
-                            while let Some(block) = sse.next_block() {
-                                let event_text = block.to_string();
-                                inspect_sse_event_block(
-                                    tag,
-                                    &event_text,
-                                    &collector,
-                                    &mut terminal_hook,
-                                    &mut terminal_tracker,
-                                )
-                                .await;
-                            }
+                            inspect_passthrough_chunk(
+                                tag, &mut sse, &collector, &mut terminal_hook, &mut terminal_tracker,
+                            ).await;
                         }
 
                         yield Ok(bytes);
@@ -1580,14 +1599,9 @@ fn create_logged_passthrough_stream_with_max_pending_bytes(
                         let tail = sse.take_tail();
                         if !tail.trim().is_empty() {
                             // The callback is handled below, so only feed the collector here.
-                            inspect_sse_event_block(
-                                tag,
-                                &tail,
-                                &collector,
-                                &mut None,
-                                &mut terminal_tracker,
-                            )
-                            .await;
+                            let _ = inspect_sse_event_block(
+                                tag, &tail, &collector, &mut None, &mut terminal_tracker, false,
+                            ).await;
                             if terminal_hook.is_some() {
                                 let tail_lines = super::sse::split_sse_lines(&tail);
                                 let event_name = tail_lines
@@ -3137,6 +3151,217 @@ mod tests {
         assert_eq!(usage.model.as_deref(), Some("grok-4.5-build-free"));
         assert_eq!(usage.input_tokens, 100);
         assert_eq!(usage.output_tokens, 25);
+    }
+
+    #[tokio::test]
+    async fn codex_usage_drop_at_frame_boundaries() {
+        use crate::proxy::handler_config::codex_stream_usage_event_filter;
+        let data = r#"data: {"response":{"usage":{"input_tokens":3,"output_tokens":2}}}"#;
+        for (chunks, known, eof) in [
+            (vec![format!("event: response.completed\r{data}\r\r")], true, false),
+            (vec!["event: response.completed\r".into(), format!("\n{data}\r"), "\n\r".into(), "\n".into()], true, false),
+            (vec![format!("event: response.completed\r{data}\r")], false, false),
+            (vec![format!("event: response.completed\n{data}\n")], false, true),
+            (vec![format!("event: image_generation.completed\ndata: {{\"usage\":{{\"input_tokens\":3,\"output_tokens\":2}}}}\n\n")], true, false),
+        ] {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let collector = SseUsageCollector::new(
+                std::time::Instant::now(), Some(codex_stream_usage_event_filter),
+                move |events, _| tx.send((events.len(), TokenUsage::from_codex_stream_events_auto(&events))).unwrap(),
+            );
+            let upstream = futures::stream::iter(chunks.clone().into_iter().map(|s| Ok(Bytes::from(s))));
+            let mut stream = Box::pin(create_logged_passthrough_stream_with_terminal_hook(
+                upstream, "test", Some(collector),
+                StreamingTimeoutConfig { first_byte_timeout: 0, idle_timeout: 0 }, None, None,
+            ));
+            for chunk in &chunks {
+                assert_eq!(stream.next().await.unwrap().unwrap(), chunk.as_bytes());
+            }
+            if eof { assert!(stream.next().await.is_none()); }
+            drop(stream);
+            let (count, usage) = tokio::time::timeout(Duration::from_secs(3), rx.recv()).await.unwrap().unwrap();
+            assert_eq!(usage.map(|u| (u.input_tokens, u.output_tokens)), known.then_some((3, 2)), "{chunks:?}");
+            assert!(count <= 1);
+            assert!(rx.recv().await.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn codex_usage_drop_during_terminal_hook() {
+        use crate::proxy::handler_config::codex_stream_usage_event_filter;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let collector = SseUsageCollector::new(
+            std::time::Instant::now(),
+            Some(codex_stream_usage_event_filter),
+            move |events, _| {
+                tx.send(TokenUsage::from_codex_stream_events_auto(&events)).unwrap();
+            },
+        );
+        let empty = serde_json::json!({"response":{
+            "output":[{"type":"compaction","encrypted_content":"fixture"}]
+        }});
+        let event = serde_json::json!({"response":{"usage":{"input_tokens":3,"output_tokens":2}}});
+        let bytes = Bytes::from(format!(
+            "event: response.completed\r\ndata: {empty}\r\n\r\nevent: response.completed\r\ndata: {event}\r\n\r\n"
+        ));
+        let mut stream = Box::pin(create_logged_passthrough_stream_with_terminal_hook(
+            futures::stream::iter([Ok(bytes)]),
+            "test",
+            Some(collector),
+            StreamingTimeoutConfig { first_byte_timeout: 0, idle_timeout: 0 },
+            None,
+            Some(Box::new(|| Box::pin(futures::future::pending()))),
+        ));
+        assert!(futures::poll!(stream.next()).is_pending());
+        drop(stream);
+        let usage = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await.unwrap().unwrap().unwrap();
+        assert_eq!((usage.input_tokens, usage.output_tokens), (3, 2));
+        assert!(rx.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn codex_usage_drop_before_upstream_eof() {
+        use crate::{app_config::AppType, mode::stack::StackTarget, provider::Provider};
+        use crate::proxy::handler_config::CODEX_PARSER_CONFIG;
+        use serde_json::json;
+        let valid = json!({"input_tokens":9,"input_tokens_details":{"cached_tokens":9},"output_tokens":4});
+        for (kind, usage, known) in [
+            ("completed", valid.clone(), true),
+            ("failed", valid, true),
+            ("incomplete", json!({"input_tokens":0,"output_tokens":0}), true),
+            ("completed", json!({"input_tokens":1}), false),
+            ("completed", json!({"input_tokens":4294967296u64,"output_tokens":1}), false),
+            ("completed", json!({"input_tokens":0,"output_tokens":"0"}), false),
+            ("unpolled", json!(null), false),
+            ("created", json!(null), false),
+            ("json", json!({"input_tokens":0,"output_tokens":0}), true),
+            ("json", json!(null), false),
+            ("json", json!({"output_tokens":3}), false),
+        ] {
+            let db = Arc::new(Database::memory().unwrap());
+            let state = build_state(db.clone());
+            state.config.write().await.enable_logging = true;
+            let streaming = kind != "json";
+            let ctx = RequestContext::new(
+                &state,
+                &json!({"model":"test","stream":streaming}),
+                &HeaderMap::new(),
+                AppType::Codex,
+                "Codex",
+                "codex",
+                Some(StackTarget {
+                    provider: Provider::with_id("p1".into(), "P1".into(), json!({}), None),
+                    upstream_model: "test".into(),
+                    original_model: "test".into(),
+                }),
+            )
+            .await
+            .unwrap();
+            if streaming {
+                let event = json!({"type":format!("response.{kind}"),"response":{"usage":usage}});
+                let mut wire = String::new();
+                if kind == "completed" {
+                    wire.push_str("data: {\"type\":\"response.completed\",\"response\":{}}\r\n\r\n");
+                    wire.push_str(&format!("data: {event}\r\n\r\n"));
+                }
+                wire.push_str(&format!("data: {event}\r\n\r\n"));
+                let chunks: Vec<_> = wire.as_bytes().chunks(7).map(Bytes::copy_from_slice).collect();
+                let upstream = futures::stream::iter(chunks.clone().into_iter().map(Ok))
+                    .chain(futures::stream::pending());
+                let mut stream = Box::pin(create_logged_passthrough_stream_with_terminal_hook(
+                    upstream,
+                    "test",
+                    create_usage_collector(&ctx, &state, 200, &CODEX_PARSER_CONFIG),
+                    StreamingTimeoutConfig { first_byte_timeout: 0, idle_timeout: 0 },
+                    None,
+                    None,
+                ));
+                if kind != "unpolled" {
+                    for chunk in chunks {
+                        assert_eq!(stream.next().await.unwrap().unwrap(), chunk);
+                    }
+                }
+                drop(stream);
+            } else {
+                let upstream = ProxyResponse::buffered(
+                    http::StatusCode::OK,
+                    HeaderMap::new(),
+                    Bytes::from(json!({"usage":usage}).to_string()),
+                );
+                handle_non_streaming(upstream, &ctx, &state, &CODEX_PARSER_CONFIG, None)
+                    .await
+                    .unwrap();
+            }
+            let id: String = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Ok(id) = db.conn.lock().unwrap().query_row(
+                        "SELECT request_id FROM proxy_request_logs", [], |r| r.get::<_, String>(0)) {
+                        break id;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await.unwrap();
+            let row = db.get_request_detail(&id).unwrap().unwrap();
+            assert_eq!(row.is_streaming, streaming);
+            assert_eq!(row.status_code, 200);
+            let expected = if known && matches!(kind, "completed" | "failed") {
+                (9, 4, 9, 0)
+            } else {
+                (0, 0, 0, 0)
+            };
+            assert_eq!((row.input_tokens,row.output_tokens,row.cache_read_tokens,row.fresh_input_tokens), expected);
+            assert_eq!(serde_json::to_value(row).unwrap()["usageKnown"], json!(known));
+            let page = db.get_request_logs(&crate::services::usage_stats::LogFilters::default(), 0, 20).unwrap();
+            assert_eq!(page.total, 1);
+            assert_eq!(serde_json::to_value(&page.data[0]).unwrap()["usageKnown"], json!(known));
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "paired local Fleet test only"]
+    async fn codex_usage_fleet_loopback() {
+        use crate::{app_config::AppType, mode::stack::StackTarget, provider::Provider};
+        use crate::proxy::handler_config::CODEX_PARSER_CONFIG;
+        use serde_json::json;
+        let port: u16 = std::env::var("QA_LOCAL_PORT").unwrap().parse().unwrap();
+        let client = reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(5)).build().unwrap();
+        let db = Arc::new(Database::memory().unwrap());
+        let state = build_state(db.clone());
+        state.config.write().await.enable_logging = true;
+        let model = "gpt-fixture-limits";
+        let request = json!({"model":model,"input":"test","stream":true});
+        for (n,(frames,known,input,output,cache)) in [(2,true,1000,200,400),(1,false,0,0,0),(1,true,0,0,0),(1,true,1000,0,1000),(1,false,0,0,0),(2,true,1000,200,400),(1,false,0,0,0),(0,true,1000,200,400),
+            // EOF cases in key-limits-gateway: no delimiter, LF, CR CR, truncated, prior terminal.
+            (0,false,0,0,0),(0,false,0,0,0),(0,true,1000,200,400),(0,false,0,0,0),(0,true,1000,200,400),
+            // Conflicting, equal, zero, zero vs nonzero, wrong type.
+            (0,false,0,0,0),(0,true,10,2,3),(0,true,10,2,0),(0,false,0,0,0),(0,false,0,0,0),
+        ].into_iter().enumerate() {
+            let ctx = RequestContext::new(&state,&request,&HeaderMap::new(),AppType::Codex,"Codex","codex",Some(StackTarget {
+                provider: Provider::with_id("p1".into(), "P1".into(), json!({}), None), upstream_model:model.into(),original_model:model.into()
+            })).await.unwrap();
+            let upstream = client.post(format!("http://127.0.0.1:{port}/v1/responses")).bearer_auth("fake-key-limit-AAAAAA").json(&request).send().await.unwrap();
+            assert_eq!(upstream.status(),200);
+            let mut body = handle_streaming(ProxyResponse::Reqwest(upstream), &ctx, &state, &CODEX_PARSER_CONFIG, None).await.into_body().into_data_stream();
+            let mut wire = Vec::new();
+            while let Some(bytes) = body.next().await {
+                wire.extend_from_slice(&bytes.unwrap());
+                if frames > 0 && wire.windows(4).filter(|w| *w == b"\r\n\r\n").count() >= frames {break;}
+            }
+            drop(body);
+            let page = tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    let p = db.get_request_logs(&crate::services::usage_stats::LogFilters::default(),0,20).unwrap();
+                    if p.data.len() > n { break p; }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await.unwrap();
+            assert_eq!(page.data.len(),n+1);
+            let id:String = db.conn.lock().unwrap().query_row("SELECT request_id FROM proxy_request_logs ORDER BY rowid DESC LIMIT 1",[],|r|r.get(0)).unwrap();
+            let r = db.get_request_detail(&id).unwrap().unwrap();
+            assert_eq!((r.input_tokens,r.output_tokens,r.cache_read_tokens,r.fresh_input_tokens,r.status_code),(input,output,cache,input-cache,200),"case {n}");
+            assert_eq!(serde_json::to_value(r).unwrap()["usageKnown"],json!(known),"case {n}");
+        }
     }
 
     #[tokio::test]

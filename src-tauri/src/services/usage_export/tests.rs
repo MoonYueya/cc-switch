@@ -448,6 +448,7 @@ fn csv_text_fields_neutralize_formulas_and_escape_quotes() {
 #[test]
 fn output_speed_matches_frontend_eligibility() {
     let base = || RequestLogDetail {
+        usage_known: None,
         request_id: "req".into(),
         provider_id: "prov".into(),
         provider_name: Some("Provider".into()),
@@ -537,6 +538,7 @@ fn output_speed_matches_frontend_eligibility() {
 #[test]
 fn request_log_cells_leave_unavailable_values_blank() {
     let log = RequestLogDetail {
+        usage_known: None,
         request_id: "req".into(),
         provider_id: "prov".into(),
         provider_name: None,

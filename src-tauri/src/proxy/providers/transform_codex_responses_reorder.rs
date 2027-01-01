@@ -54,20 +54,28 @@ pub fn normalize_tool_output_grouping(body: &mut Value) -> bool {
     let Some(input) = body.get_mut("input").and_then(Value::as_array_mut) else {
         return false;
     };
-    let mut original = std::mem::take(input);
-    let mut result = Vec::with_capacity(original.len());
-    let mut deferred: Vec<Value> = Vec::new();
-    let mut changed = false;
+    let Some(order) = grouping_order(input) else {
+        return false;
+    };
+    *input = order.into_iter().map(|i| input[i].take()).collect();
+    true
+}
 
-    for turn in original.split_inclusive_mut(is_user_message) {
+/// Plan using indices only. The bounded projection can ask the same question
+/// without editing the request or copying any message or tool result.
+pub(crate) fn grouping_order(input: &[Value]) -> Option<Vec<usize>> {
+    let mut result = Vec::with_capacity(input.len());
+    let mut deferred = Vec::new();
+    let mut changed = false;
+    let mut start = 0;
+    for turn in input.split_inclusive(is_user_message) {
         let output_positions = tool_output_positions(turn, is_tool_output);
         let mut pending = HashSet::new();
-        for (index, slot) in turn.iter_mut().enumerate() {
-            let item = slot.take();
+        for (index, item) in turn.iter().enumerate() {
             let kind = item["type"].as_str().unwrap_or_default();
             match kind {
                 "function_call" | "custom_tool_call" | "local_shell_call" | "tool_search_call" => {
-                    if let Some(id) = call_id_of(&item) {
+                    if let Some(id) = call_id_of(item) {
                         if output_positions
                             .get(id)
                             .is_some_and(|&output| output > index)
@@ -77,27 +85,27 @@ pub fn normalize_tool_output_grouping(body: &mut Value) -> bool {
                     }
                 }
                 kind if is_tool_output(kind) => {
-                    if let Some(id) = call_id_of(&item) {
+                    if let Some(id) = call_id_of(item) {
                         pending.remove(id);
                     }
                 }
                 _ if !pending.is_empty()
-                    && matches!(message_role(&item), Some("developer" | "system")) =>
+                    && matches!(message_role(item), Some("developer" | "system")) =>
                 {
-                    deferred.push(item);
+                    deferred.push(start + index);
                     continue;
                 }
                 _ => {}
             }
             changed |= !deferred.is_empty();
-            result.push(item);
+            result.push(start + index);
             if pending.is_empty() {
                 result.append(&mut deferred);
             }
         }
+        start += turn.len();
     }
-    *input = result;
-    changed
+    changed.then_some(result)
 }
 
 #[cfg(test)]

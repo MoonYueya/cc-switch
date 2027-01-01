@@ -112,6 +112,7 @@ pub struct UsageLogger<'a> {
     reasoning_effort: Option<&'a str>,
     speed: SpeedTier,
     stream_error: Option<(u16, String)>,
+    usage_known: Option<bool>,
 }
 
 impl<'a> UsageLogger<'a> {
@@ -121,7 +122,13 @@ impl<'a> UsageLogger<'a> {
             reasoning_effort: None,
             speed: SpeedTier::Standard,
             stream_error: None,
+            usage_known: None,
         }
+    }
+
+    pub(crate) fn with_usage_known(mut self, known: Option<bool>) -> Self {
+        self.usage_known = known;
+        self
     }
 
     pub fn with_reasoning_effort(mut self, effort: Option<&'a str>) -> Self {
@@ -142,6 +149,14 @@ impl<'a> UsageLogger<'a> {
 
     /// 记录成功的请求
     pub fn log_request(&self, log: &RequestLog) -> Result<(), AppError> {
+        self.log_request_with_availability(log, self.usage_known)
+    }
+
+    fn log_request_with_availability(
+        &self,
+        log: &RequestLog,
+        usage_known: Option<bool>,
+    ) -> Result<(), AppError> {
         let conn = crate::database::lock_conn!(self.db.conn);
 
         let (input_cost, output_cost, cache_read_cost, cache_creation_cost, total_cost) =
@@ -238,8 +253,8 @@ impl<'a> UsageLogger<'a> {
                 input_cost_usd, output_cost_usd, cache_read_cost_usd, cache_creation_cost_usd, total_cost_usd,
                 latency_ms, first_token_ms, status_code, error_message, session_id,
                 provider_type, is_streaming, cost_multiplier, created_at, reasoning_effort,
-                pricing_tier
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)"
+                pricing_tier, usage_known
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28)"
         );
         let affected_rows = conn
             .execute(
@@ -272,6 +287,7 @@ impl<'a> UsageLogger<'a> {
                     created_at,
                     self.reasoning_effort,
                     log.pricing_tier,
+                    usage_known,
                 ],
             )
             .map_err(|e| AppError::Database(format!("记录请求日志失败: {e}")))?;
@@ -359,7 +375,7 @@ impl<'a> UsageLogger<'a> {
             pricing_tier: None,
         };
 
-        self.log_request(&log)
+        self.log_request_with_availability(&log, (log.app_type == "codex").then_some(false))
     }
 
     /// 获取模型定价

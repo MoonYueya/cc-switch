@@ -497,6 +497,217 @@ fn responses_body_with_tool_results() {
     assert_eq!(body["input"][7]["output"][0]["text"], REDACTED);
 }
 
+fn native_history(mut body: Value, filter_tool_results: bool) -> Value {
+    use PrivacyRuleMatchType::Keyword;
+    let config = PrivacyFilterConfig {
+        enabled: true,
+        filter_tool_results,
+        custom_rules: vec![
+            custom_rule("word", Keyword, "priority", false, "MASK"),
+            custom_rule("detail", Keyword, "high", false, "MASK"),
+            custom_rule("media", Keyword, "base64", false, "MASK"),
+            custom_rule("second", Keyword, "[IP]", false, "SECOND"),
+        ],
+        ..Default::default()
+    };
+    redact_request_body_with_config(&mut body, ZH, &config);
+    redact_history_extensions(&mut body, ZH, &config);
+    body
+}
+
+#[test]
+fn native_history_keeps_opaque_payloads_only_at_their_protocol_paths() {
+    const BLOB: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789AB";
+    let history = |text: &str| json!({"input":[
+        {"type":"agent_message", "author":"/priority", "recipient":"/priority/worker", "content":[
+            {"type":"input_text", "text":text},
+            {"type":"encrypted_content", "encrypted_content":BLOB, "text":text, "note":text},
+            {"type":"encrypted_content", "text":BLOB, "note":text}
+        ]},
+        {"role":"assistant", "content":[
+            {"type":"thinking", "thinking":BLOB, "signature":BLOB, "note":text},
+            {"type":"refusal", "refusal":BLOB, "note":text}
+        ]},
+        {"role":"user", "content":[
+            {"type":"input_file", "file_id":"file_priority", "file_data":BLOB, "note":text},
+            {"type":"encrypted_content", "encrypted_content":text, "text":text},
+            {"type":"input_text", "text":text, "signature":text, "file_data":text},
+            {"type":"future", "extension":[
+                {"type":"thinking", "signature":text}, {"type":"input_file", "file_data":text}
+            ]}
+        ]}
+    ]});
+    assert!(native_history(history(BLOB), false) == history("[密钥]"));
+}
+
+#[test]
+fn native_history_keeps_control_values_but_not_neighboring_text() {
+    let history = |note: &str| json!({
+        "service_tier":"priority", "previous_response_id":"resp_priority",
+        "reasoning":{"effort":"high", "note":note},
+        "future":{"type":"priority", "nested":[{"type":"priority", "name":note}]},
+        "input":[
+            {"type":"configuration_update", "reasoning":{"effort":"high", "note":note}},
+            {"type":"function_call", "name":"priority", "call_id":"priority", "arguments":"{}",
+             "extra_content":{"google":{"thought_signature":"priority", "note":note}, "note":note}},
+            {"type":"tool_search_call", "execution":"priority", "call_id":"priority",
+             "arguments":{"query":"priority"}, "note":note},
+            {"type":"tool_search_output", "execution":"priority", "call_id":"priority",
+             "tools":[{"type":"function", "name":"priority", "description":"priority"}],
+             "output":[{"type":"tool_reference", "name":"priority", "note":note}]},
+            {"type":"priority", "payload":{"type":"priority", "effort":note, "file_id":note}}
+        ]
+    });
+    assert!(native_history(history("priority"), true) == history("MASK"));
+}
+
+#[test]
+fn native_history_requires_a_complete_inline_media_source() {
+    let history = |text: &str, encoding: &str| json!({"input":[
+        {"role":"user", "content":[
+            {"type":"input_image", "image_url":"data:image/png;base64,YQ==", "detail":"high"},
+            {"type":"input_image", "image_url":format!("data:image/not-a-url {text}")},
+            {"type":"input_image", "image_url":{
+                "url":format!("data:image/png;{encoding},YQ== {text}"), "caption":text
+            }}
+        ]},
+        {"type":"function_call_output", "call_id":"c", "output":{"content":[
+            {"type":"input_image", "image_url":{
+                "url":"DATA:IMAGE/PNG;base64,YQ==", "detail":"high", "caption":text
+            }},
+            {"type":"input_audio", "audio_url":"data:audio/wav;base64,YQ==", "note":text}
+        ]}}
+    ]});
+    assert!(native_history(history("192.0.2.7", "base64"), true) == history("[IP]", "MASK"));
+}
+
+#[test]
+fn large_responses_integration_result_media_keep_inline_data_not_adjacent_text() {
+    let data = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789AB".repeat(160);
+    let url = format!("data:image/png;base64,{data}");
+    let history = |note: &str| json!({"input":[
+        {"type":"function_call_output", "call_id":"a", "output":url},
+        {"type":"function_call_output", "call_id":"b", "output":[
+            url, {"image_url":{"url":url, "caption":note}},
+            {"type":"input_image", "image_url":url, "note":note},
+            {"type":"future", "image_url":note}, format!("data:image/not-a-url {note}")
+        ]},
+        {"role":"user", "content":[{"type":"tool_result", "tool_use_id":"priority", "content":url}]}
+    ]});
+    assert!(native_history(history("192.0.2.7"), false) == history("192.0.2.7"));
+    assert!(native_history(history("192.0.2.7"), true) == history("[IP]"));
+}
+
+#[test]
+fn large_responses_integration_boundary_inline_media() {
+    let history = |ip: &str, encoding: &str| json!({"input":[{"role":"user","content":[
+        {"type":"input_image","image_url":format!("data:image/png/{ip};{encoding},A")},
+        {"type":"input_image","image_url":format!("data:image/png/{ip};{encoding},YQ==")},
+        {"type":"input_image","image_url":format!("data:image/png;{encoding},A")},
+        {"type":"input_image","image_url":format!("data:image/png;{encoding},YQ=")},
+        {"type":"input_image","image_url":format!("data:image/png;{ip};{encoding},YQ==")},
+        {"type":"input_image","image_url":"data:image/svg+xml;base64,YQ=="},
+        {"type":"input_image","image_url":"data:image/svg+xml;charset=utf-8;base64,YQ=="}
+    ]}]});
+    assert_eq!(
+        native_history(history("192.0.2.7", "base64"), true),
+        history("[IP]", "MASK")
+    );
+}
+
+fn mcp_result(word: &str, note: &str) -> Value {
+    const GIF: &str = "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAICRAEAOw==";
+    json!({"content":[
+        {"type":"image","mimeType":"image/gif","data":GIF,"caption":note},
+        {"type":"text","text":word}, {"data":word},
+        {"type":"image","mimeType":"text/plain","data":word},
+        {"type":"image","mimeType":"image/gif","data":format!("{word}=")}
+    ], "extra":{"data":note}})
+}
+
+fn filter_mcp_result(output: Value, filter_tool_results: bool) -> Value {
+    let config = PrivacyFilterConfig {
+        enabled: true,
+        filter_tool_results,
+        custom_rules: vec![custom_rule("gif", PrivacyRuleMatchType::Keyword, "R0lGODlh", false, "MASK")],
+        ..Default::default()
+    };
+    let mut body = json!({"input":[{"type":"function_call_output","call_id":"a","output":output}]});
+    redact_request_body_with_config(&mut body, ZH, &config);
+    redact_history_extensions(&mut body, ZH, &config);
+    body["input"][0]["output"].take()
+}
+
+#[test]
+fn large_responses_integration_boundary_mcp_object() {
+    let result = mcp_result("R0lGODlh", "192.0.2.7");
+    assert_eq!(filter_mcp_result(result.clone(), false), result);
+    assert_eq!(filter_mcp_result(result, true), mcp_result("MASK", "[IP]"));
+}
+
+#[test]
+fn large_responses_integration_boundary_mcp_json() {
+    let result = Value::String(mcp_result("R0lGODlh", "192.0.2.7").to_string());
+    assert_eq!(filter_mcp_result(result.clone(), false), result);
+    assert_eq!(filter_mcp_result(result, true), mcp_result("MASK", "[IP]").to_string());
+    let ordinary = r#"{ "type":"image", "mimeType": "text/plain", "data": "R0lGODlh" }"#;
+    assert_eq!(
+        filter_mcp_result(json!(ordinary), true),
+        r#"{ "type":"image", "mimeType": "text/plain", "data": "MASK" }"#
+    );
+}
+
+#[test]
+fn large_responses_integration_boundary_web_sources() {
+    let history = |note: &str| json!({"input":[{"type":"web_search_call","id":"priority",
+        "action":{"type":"search","query":"192.0.2.7","queries":["priority"],"sources":[{
+            "type":"url","url":"https://192.0.2.7/priority","extra":{"note":note,"url":note}
+        }]}
+    }]});
+    assert_eq!(native_history(history("192.0.2.7"), false), history("192.0.2.7"));
+    assert_eq!(native_history(history("192.0.2.7"), true), history("[IP]"));
+}
+
+#[test]
+fn large_responses_integration_citation_ids_are_not_free_text() {
+    let history = |note: &str| json!({"input":[{"role":"assistant", "content":[
+        {"type":"output_text", "text":"priority", "annotations":[
+            {"type":"file_citation", "file_id":"file_priority", "index":0, "note":note},
+            {"type":"container_file_citation", "container_id":"cntr_priority", "file_id":"file_priority"},
+            {"type":"future", "file_id":note}
+        ]}
+    ]}]});
+    assert!(native_history(history("priority"), true) == history("MASK"));
+}
+
+#[test]
+fn native_history_result_switch_covers_wrappers_and_nested_results_once() {
+    let history = |output: &str, note: &str, literal: &str| json!({"input":[
+        {"type":"function_call_output", "call_id":"a", "output":{"type":"input_text", "text":output}},
+        {"type":"local_shell_call", "id":"priority", "call_id":"shell_priority",
+         "action":{"type":"exec", "command":["priority"]}, "note":note},
+        {"type":"local_shell_call_output", "call_id":"shell_priority", "output":[
+            output, {"type":"text", "text":output}, {"nested":output}
+        ], "note":note},
+        {"type":"custom_tool_call_output", "call_id":"b", "role":"assistant", "output":[
+            output, {"type":"input_text", "text":output}, {"type":"priority", "data":[output]}
+        ]},
+        {"role":"user", "content":[
+            {"type":"input_text", "text":literal},
+            {"type":"tool_result", "tool_use_id":"priority", "content":output, "note":note},
+            {"type":"tool_result", "content":{"content":[{"type":"text", "text":output}]}},
+            {"type":"tool_result", "content":[
+                output, {"untyped":[output]}, {"type":"text", "text":output, "note":output},
+                {"type":"tool_result", "content":[{"type":"text", "text":output}]}
+            ]}
+        ]}
+    ]});
+    for (enabled, expected) in [(false, "192.0.2.7"), (true, "[IP]")] {
+        let got = native_history(history("192.0.2.7", "priority", "[IP]"), enabled);
+        assert!(got == history(expected, "MASK", "SECOND"), "tool_results={enabled}");
+    }
+}
+
 fn gemini_body() -> Value {
     json!({
         "systemInstruction": { "parts": [{ "text": SECRET }] },

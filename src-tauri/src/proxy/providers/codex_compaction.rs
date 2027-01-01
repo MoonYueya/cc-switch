@@ -16,7 +16,7 @@
 //!   来源（可能正是这家自己签发的），原样发出，上游明确拒绝后再由 `opaque_state_rectifier`
 //!   换掉。
 
-use crate::proxy::sse::{strip_sse_field, SseBuffer};
+use crate::proxy::sse::{split_sse_lines, strip_sse_field, SseBuffer};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use bytes::Bytes;
 use futures::stream::{Stream, StreamExt};
@@ -80,7 +80,7 @@ pub(crate) fn decode_compaction_summary(encrypted_content: &str) -> Option<Strin
     String::from_utf8(bytes).ok()
 }
 
-fn is_ccswitch_envelope(encrypted_content: &str) -> bool {
+pub(crate) fn is_ccswitch_envelope(encrypted_content: &str) -> bool {
     encrypted_content.starts_with(CCSWITCH_ENVELOPE_PREFIX)
 }
 
@@ -103,13 +103,18 @@ pub(crate) fn is_unrecognized_compaction_item(item: &Value) -> bool {
     is_compaction_item(item) && own_compaction_summary(item).is_none()
 }
 
-fn has_compaction_payload<'a>(items: impl IntoIterator<Item = &'a Value>) -> bool {
-    items
-        .into_iter()
-        .any(|item| is_compaction_item(item) && compaction_encrypted_content(item).is_some())
+fn has_compaction_payload(item: &Value) -> bool {
+    is_compaction_item(item)
+        && compaction_encrypted_content(item).is_some_and(|content| {
+            if is_ccswitch_envelope(content) {
+                decode_compaction_summary(content).is_some_and(|text| !text.trim().is_empty())
+            } else {
+                !content.trim().is_empty()
+            }
+        })
 }
 
-fn own_compaction_message(summary: &str) -> Value {
+pub(crate) fn own_compaction_message(summary: &str) -> Value {
     user_message_item(&format!("{SUMMARY_PREFIX}\n{summary}"))
 }
 
@@ -194,6 +199,17 @@ pub(crate) fn compaction_incomplete_reason(finish_reason: Option<&str>) -> Optio
 /// 一律以 `resp_` 开头，见 `transform_codex_chat::chat_reasoning_item_id`）。
 const CONVERTED_REASONING_ID_PREFIX: &str = "rs_resp_";
 
+pub(crate) fn has_converted_reasoning_id(item: &Value) -> bool {
+    item.get("type").and_then(Value::as_str) == Some("reasoning")
+        && item.get("id").and_then(Value::as_str)
+            .is_some_and(|id| id.starts_with(CONVERTED_REASONING_ID_PREFIX))
+        && item.get("encrypted_content").and_then(Value::as_str).is_none_or(str::is_empty)
+}
+
+pub(crate) fn has_empty_auto_choice(body: &Value) -> bool {
+    body.get("tool_choice").and_then(Value::as_str) == Some("auto") && !request_has_tools(body)
+}
+
 /// 原生 Responses 格式的第三方上游：去掉转换合成的推理 id，返回去掉的数量。
 ///
 /// 这种 id 没有哪家上游存过。Codex 切到原生 Responses 供应商后会原样回放，上游按 id 查不到
@@ -208,16 +224,7 @@ pub(crate) fn strip_converted_reasoning_ids(body: &mut Value) -> usize {
 
     let mut stripped = 0;
     for item in items {
-        let converted = item.get("type").and_then(Value::as_str) == Some("reasoning")
-            && item
-                .get("id")
-                .and_then(Value::as_str)
-                .is_some_and(|id| id.starts_with(CONVERTED_REASONING_ID_PREFIX))
-            && item
-                .get("encrypted_content")
-                .and_then(Value::as_str)
-                .is_none_or(str::is_empty);
-        if converted {
+        if has_converted_reasoning_id(item) {
             if let Some(object) = item.as_object_mut() {
                 object.remove("id");
                 stripped += 1;
@@ -234,36 +241,27 @@ pub(crate) fn strip_converted_reasoning_ids(body: &mut Value) -> usize {
 /// 别的压缩条目看不出来源，可能正是这家自己签发、能正常解开的，原样发出；上游明确拒绝后
 /// 由 `opaque_state_rectifier` 换成文字重试。请求里没有前两类条目时一个字节都不动。
 pub(crate) fn prepare_native_third_party_request(body: &mut Value) -> bool {
-    let Some(items) = body.get("input").and_then(Value::as_array) else {
+    let Some(items) = body.get_mut("input").and_then(Value::as_array_mut) else {
         return false;
     };
-    if !items
-        .iter()
-        .any(|item| is_compaction_trigger(item) || own_compaction_summary(item).is_some())
-    {
-        return false;
-    }
-
+    // A single saved summary must not duplicate an entire large history.
+    let mut changed = false;
     let mut compaction = false;
-    let rewritten: Vec<Value> = items
-        .iter()
-        .map(|item| {
-            if is_compaction_trigger(item) {
-                compaction = true;
-                compaction_prompt_item()
-            } else if let Some(summary) = own_compaction_summary(item) {
-                own_compaction_message(&summary)
-            } else {
-                item.clone()
-            }
-        })
-        .collect();
-    body["input"] = Value::Array(rewritten);
-
+    for item in items {
+        if is_compaction_trigger(item) {
+            compaction = true;
+            *item = compaction_prompt_item();
+        } else if let Some(summary) = own_compaction_summary(item) {
+            *item = own_compaction_message(&summary);
+        } else {
+            continue;
+        }
+        changed = true;
+    }
     if compaction {
         shape_summary_turn_request(body);
     }
-    true
+    changed
 }
 
 /// 压缩回合被原生 Responses 第三方拒绝（HTTP 400）后的重试请求体：改写同
@@ -283,6 +281,14 @@ pub(crate) fn compaction_retry_without_tool_choice(request: &Value) -> Option<Va
     Some(body)
 }
 
+/// Only these direct input items carry a list of tool definitions.
+pub(crate) fn input_item_tools(item: &Value) -> Option<&[Value]> {
+    match item.get("type")?.as_str()? {
+        "additional_tools" | "tool_search_output" => Some(item.get("tools")?.as_array()?.as_slice()),
+        _ => None,
+    }
+}
+
 /// 压缩回合有没有可调用工具：顶层 `tools` 非空，或 `input` 含非空的
 /// `additional_tools` / `tool_search_output`（Responses Lite 下顶层 `tools` 可省略）。
 /// 空数组按无工具处理，避免对严格上游多发 `tool_choice`。
@@ -297,15 +303,7 @@ fn request_has_tools(body: &Value) -> bool {
     body.get("input")
         .and_then(Value::as_array)
         .is_some_and(|items| {
-            items.iter().any(|item| {
-                matches!(
-                    item.get("type").and_then(Value::as_str),
-                    Some("additional_tools" | "tool_search_output")
-                ) && item
-                    .get("tools")
-                    .and_then(Value::as_array)
-                    .is_some_and(|tools| !tools.is_empty())
-            })
+            items.iter().filter_map(input_item_tools).any(|tools| !tools.is_empty())
         })
 }
 
@@ -318,7 +316,7 @@ fn request_has_tools(body: &Value) -> bool {
 /// 只认 `"auto"`：它就是省略时的默认值，没有工具时两个字段都不起作用，去掉前后语义相同。
 /// 请求里有可调用工具、或 `tool_choice` 是别的值时逐字节不变。返回是否改了请求。
 pub(crate) fn drop_auto_tool_choice_without_tools(body: &mut Value) -> bool {
-    if body.get("tool_choice").and_then(Value::as_str) != Some("auto") || request_has_tools(body) {
+    if !has_empty_auto_choice(body) {
         return false;
     }
     let Some(obj) = body.as_object_mut() else {
@@ -459,13 +457,25 @@ where
                         yield Err(error);
                         return;
                     }
+                    // 客户端可能在原生 done 后立即断开；同块已收到的 usage 必须一起交付，
+                    // 但不能为等终态而预读下一块。
+                    let mut output = Vec::new();
                     while let Some(block) = sse.next_block() {
                         if block.trim().is_empty() {
                             continue;
                         }
-                        for event in state.handle_block(block) {
-                            yield Ok(event);
+                        if let Some(event) = state.handle_block(block) {
+                            output.extend_from_slice(&event);
                         }
+                        if state.terminal {
+                            break;
+                        }
+                    }
+                    if !output.is_empty() {
+                        yield Ok(Bytes::from(output));
+                    }
+                    if state.terminal {
+                        return;
                     }
                 }
                 Err(e) => {
@@ -477,103 +487,204 @@ where
 
         let tail = sse.take_tail();
         if !tail.trim().is_empty() {
-            for event in state.handle_block(&tail) {
+            if let Some(event) = state.handle_block(&tail) {
                 yield Ok(event);
             }
+        }
+        if !state.terminal {
+            yield Ok(state.truncated());
         }
     }
 }
 
 #[derive(Default)]
 struct NativeCompactionState {
-    done_items: Vec<Value>,
+    terminal: bool,
+    response_id: Option<Value>,
+    usage: Option<Value>,
+    done_items: Vec<(Option<u64>, Value)>,
     next_output_index: u64,
 }
 
 impl NativeCompactionState {
-    fn handle_block(&mut self, block: &str) -> Vec<Bytes> {
-        let passthrough = || vec![Bytes::from(format!("{block}\n\n"))];
-        let data = block
-            .lines()
+    fn handle_block(&mut self, block: &str) -> Option<Bytes> {
+        let passthrough = || Some(Bytes::from(format!("{block}\n\n")));
+        let lines = split_sse_lines(block);
+        let data = lines
+            .iter()
             .filter_map(|line| strip_sse_field(line, "data"))
             .collect::<Vec<_>>()
             .join("\n");
+        if data.trim() == "[DONE]" {
+            self.terminal = true;
+            return Some(self.truncated());
+        }
+        let header = lines
+            .iter()
+            .rev()
+            .find_map(|line| strip_sse_field(line, "event"));
         let Ok(event) = serde_json::from_str::<Value>(&data) else {
+            if !data.is_empty()
+                && matches!(
+                    header,
+                    Some(
+                        "response.failed" | "response.incomplete" | "response.cancelled"
+                            | "response.canceled" | "error"
+                    )
+                )
+            {
+                self.terminal = true;
+            }
             return passthrough();
         };
+        let kind = event.get("type").and_then(Value::as_str);
+        let response = &event["response"];
+        if response["id"].is_string() {
+            self.response_id = Some(response["id"].clone());
+        }
+        if let Some(usage) = response
+            .get("usage")
+            .filter(|v| v.is_object())
+            .or_else(|| event.get("usage").filter(|v| v.is_object()))
+        {
+            self.usage = Some(usage.clone());
+        }
 
-        match event.get("type").and_then(Value::as_str) {
-            Some("response.output_item.done") => {
-                if let Some(index) = event.get("output_index").and_then(Value::as_u64) {
-                    self.next_output_index = self.next_output_index.max(index + 1);
-                }
-                if let Some(item) = event.get("item") {
-                    self.done_items.push(item.clone());
-                }
-                passthrough()
+        // SSE event 与 JSON type 不一致时，失败信号优先于 completed 和已有摘要。
+        let is = |name| kind == Some(name) || header == Some(name);
+        let failed = is("response.failed")
+            || is("response.cancelled")
+            || is("response.canceled")
+            || is("error")
+            || !event["error"].is_null()
+            || !response["error"].is_null();
+        if failed || is("response.incomplete") || is("response.completed") {
+            self.terminal = true;
+            if is("error") && !is("response.completed") && response.is_null() {
+                return passthrough();
             }
-            Some("response.completed") => self.finish(event),
-            _ => passthrough(),
+            let mut value = if response.is_object() {
+                response.clone()
+            } else {
+                json!({})
+            };
+            if value["error"].is_null() && !event["error"].is_null() {
+                value["error"] = event["error"].clone();
+            }
+            self.restore_metadata(&mut value);
+            if failed
+                || !response.is_object()
+                || value.get("status").is_some_and(|status| {
+                    !matches!(status.as_str(), Some("completed" | "incomplete"))
+                })
+            {
+                return Some(Self::failed(
+                    value,
+                    "compaction_failed",
+                    "Upstream compaction failed",
+                ));
+            }
+            if is("response.incomplete") || value["status"] == "incomplete" {
+                value["status"] = json!("incomplete");
+                return Some(response_event("response.incomplete", value));
+            }
+            return Some(self.finish(value));
+        }
+
+        if kind.or(header) == Some("response.output_item.done") {
+            let index = event.get("output_index").and_then(Value::as_u64);
+            if let Some(index) = index {
+                self.next_output_index = self.next_output_index.max(index.saturating_add(1));
+            }
+            if let Some(item) = event.get("item") {
+                // 重放同一条 done 不应重复交付或拼接；不同位置允许有相同正文。
+                if self.done_items.iter().any(|(seen_index, seen)| {
+                    seen == item && (seen_index == &index || item["id"].is_string())
+                }) {
+                    return None;
+                }
+                self.done_items.push((index, item.clone()));
+            }
+        }
+        passthrough()
+    }
+
+    fn restore_metadata(&mut self, response: &mut Value) {
+        if response["id"].is_null() {
+            if let Some(id) = self.response_id.take() {
+                response["id"] = id;
+            }
+        }
+        if response["usage"].is_null() {
+            if let Some(usage) = self.usage.take() {
+                response["usage"] = usage;
+            }
         }
     }
 
-    fn finish(&mut self, event: Value) -> Vec<Bytes> {
-        let mut response = event.get("response").cloned().unwrap_or_else(|| json!({}));
-        let status = response
-            .get("status")
-            .and_then(Value::as_str)
-            .unwrap_or("completed");
-        if status == "incomplete" {
-            return vec![response_event("response.incomplete", response)];
-        }
+    fn truncated(&mut self) -> Bytes {
+        let mut response = json!({});
+        self.restore_metadata(&mut response);
+        Self::failed(
+            response,
+            "stream_truncated",
+            "Upstream compaction stream ended before a terminal response",
+        )
+    }
 
-        // 上游已返回带密文的 compaction 条目（如转发官方后端的中转站）时原样透传，
-        // 避免把空白伴随消息误判为空摘要或重复合成第二个 compaction 条目。
-        if has_compaction_payload(&self.done_items)
-            || response
-                .get("output")
-                .and_then(Value::as_array)
-                .is_some_and(has_compaction_payload)
-        {
-            return vec![response_event("response.completed", response)];
+    fn failed(mut response: Value, code: &str, message: &str) -> Bytes {
+        response["status"] = json!("failed");
+        if response["error"].is_null() {
+            response["error"] = json!({ "type": code, "code": code, "message": message });
         }
+        response_event("response.failed", response)
+    }
 
-        let mut summary = summary_from_output_items(&self.done_items);
+    fn finish(&self, mut response: Value) -> Bytes {
+        let done = self.done_items.iter().map(|(_, item)| item);
+        if done.clone().any(has_compaction_payload) {
+            return response_event("response.completed", response);
+        }
+        let output = response["output"].as_array().map_or(&[][..], Vec::as_slice);
+        if let Some(index) = output.iter().position(has_compaction_payload) {
+            // 有些中转站只在终态提供密文，按原位置补发，不能重新包装。
+            return completed_with_done(response, index, index as u64);
+        }
+        let mut summary = summary_from_output_items(done);
         if summary.is_empty() {
-            if let Some(output) = response.get("output").and_then(Value::as_array) {
-                summary = summary_from_output_items(output);
-            }
+            summary = summary_from_output_items(output);
         }
         if summary.is_empty() {
-            response["status"] = json!("failed");
-            response["error"] = json!({
-                "type": "compaction_summary_empty",
-                "message": "Upstream returned no summary text for the compaction turn"
-            });
-            return vec![response_event("response.failed", response)];
+            return Self::failed(
+                response,
+                "compaction_summary_empty",
+                "Upstream returned no summary text for the compaction turn",
+            );
         }
 
+        let index = output.len();
+        let output_index = (index as u64).max(self.next_output_index);
         let item = compaction_output_item(&summary);
-        let output_index = response
-            .get("output")
-            .and_then(Value::as_array)
-            .map(|output| output.len() as u64)
-            .unwrap_or(0)
-            .max(self.next_output_index);
-        let item_done = response_event_with(
-            "response.output_item.done",
-            json!({
-                "type": "response.output_item.done",
-                "output_index": output_index,
-                "item": item
-            }),
-        );
         match response.get_mut("output").and_then(Value::as_array_mut) {
             Some(output) => output.push(item),
             None => response["output"] = json!([item]),
         }
-        vec![item_done, response_event("response.completed", response)]
+        completed_with_done(response, index, output_index)
     }
+}
+
+// 同一终态派生的两个 SSE 事件必须一次交给 usage 采集器：客户端看到 done 后可能立即断开。
+fn completed_with_done(response: Value, index: usize, output_index: u64) -> Bytes {
+    let done = response_event_with(
+        "response.output_item.done",
+        json!({
+            "type": "response.output_item.done",
+            "output_index": output_index,
+            "item": response["output"][index]
+        }),
+    );
+    let completed = response_event("response.completed", response);
+    Bytes::from([done.as_ref(), completed.as_ref()].concat())
 }
 
 fn response_event(event: &str, response: Value) -> Bytes {
@@ -1036,6 +1147,183 @@ mod tests {
             done_compactions[0]["item"]["encrypted_content"],
             "gAAAA-upstream"
         );
+    }
+
+    const PARTIAL: &str = concat!(
+        "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\",",
+        "\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"partial\"}]}}\n\n"
+    );
+
+    const NATIVE_DONE: &str = concat!(
+        "data: {\"type\":\"response.output_item.done\",\"output_index\":1,",
+        "\"item\":{\"type\":\"compaction\",\"id\":\"cmp_test\",\"encrypted_content\":\"opaque\"}}\n\n"
+    );
+
+    #[tokio::test]
+    async fn native_done_does_not_poll_next_chunk_before_delivery() {
+        let upstream = futures::stream::iter([Ok::<_, std::io::Error>(Bytes::from_static(
+            NATIVE_DONE.as_bytes(),
+        ))])
+        .chain(futures::stream::poll_fn(|_| panic!("polled past done")));
+        let mut stream = Box::pin(create_native_compaction_sse_stream(upstream));
+        assert_eq!(stream.next().await.unwrap().unwrap(), NATIVE_DONE);
+    }
+
+    #[tokio::test]
+    async fn native_stream_collects_usage_before_drop_at_done() {
+        use crate::proxy::{
+            handler_config::codex_stream_usage_event_filter,
+            handler_context::StreamingTimeoutConfig,
+            response_processor::{create_logged_passthrough_stream_with_terminal_hook, SseUsageCollector},
+            usage::parser::TokenUsage,
+        };
+        let message = json!({"type":"message","content":[{"type":"output_text","text":"summary"}]});
+        let native = json!({"type":"compaction","id":"cmp_test","encrypted_content":"opaque"});
+        for (output, same_chunk_done) in [
+            (json!([message]), false),
+            (json!([message, native]), false),
+            (json!([message, native]), true),
+        ] {
+            let response = json!({"status":"completed","output":output,
+                "usage":{"input_tokens":23,"output_tokens":7}});
+            let chunks = if same_chunk_done {
+                vec![Bytes::from(format!(
+                    "{NATIVE_DONE}data: {{\"type\":\"response.completed\",\"response\":{response}}}\n\n"
+                ))]
+            } else {
+                format!("event: response.completed\rdata: {{\rdata: \"response\":{response}}}\r\r")
+                    .bytes().map(|byte| Bytes::from(vec![byte])).collect()
+            };
+            let upstream = futures::stream::iter(chunks.into_iter().map(Ok::<_, std::io::Error>));
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let collector = SseUsageCollector::new(
+                std::time::Instant::now(),
+                Some(codex_stream_usage_event_filter),
+                move |events, _| {
+                    tx.send(TokenUsage::from_codex_stream_events_auto(&events)).unwrap();
+                },
+            );
+            let mut stream = Box::pin(create_logged_passthrough_stream_with_terminal_hook(
+                create_native_compaction_sse_stream(upstream),
+                "test",
+                Some(collector),
+                StreamingTimeoutConfig { first_byte_timeout: 0, idle_timeout: 0 },
+                None,
+                None,
+            ));
+            let chunk = stream.next().await.unwrap().unwrap();
+            drop(stream);
+            let usage = tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv())
+                .await.unwrap().unwrap().expect("missing usage after drop at done");
+            assert_eq!((usage.input_tokens, usage.output_tokens), (23, 7));
+            let events = parse_events(std::str::from_utf8(&chunk).unwrap());
+            assert_eq!(events.len(), 2);
+            assert_eq!(events[0]["type"], "response.output_item.done");
+            assert_eq!(events[0]["output_index"], 1);
+            assert_eq!(events[0]["item"], events[1]["response"]["output"][1]);
+            assert_eq!(events[1]["type"], "response.completed");
+            if output.as_array().unwrap().len() == 2 {
+                assert_eq!(events[0]["item"], native);
+                assert_eq!(events[1]["response"], response);
+            }
+            assert!(rx.recv().await.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn native_stream_bare_cr_failure_header_beats_json_completion() {
+        let terminal = json!({"type":"response.completed","response":{"status":"completed"}});
+        let events = run_native(&format!("{PARTIAL}event: response.failed\rdata: {terminal}\r\rdata: {terminal}\n\n")).await;
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[1]["type"], "response.failed");
+    }
+
+    #[tokio::test]
+    async fn native_stream_deduplicates_replays_not_equal_text_at_distinct_indices() {
+        let done = |index| json!({"type":"response.output_item.done","output_index":index,
+            "item":{"type":"message","content":[{"type":"output_text","text":"same"}]}});
+        let first = done(0);
+        let second = done(1);
+        let terminal = json!({"type":"response.completed","response":{"status":"completed"}});
+        let events = run_native(&format!(
+            "data: {first}\n\ndata: {second}\n\ndata: {first}\n\ndata: {terminal}\n\n"
+        )).await;
+        assert_eq!(events.len(), 4);
+        assert_eq!(events[2]["output_index"], 2);
+        assert_eq!(own_compaction_summary(&events[2]["item"]).as_deref(), Some("same\n\nsame"));
+    }
+
+    #[tokio::test]
+    async fn native_stream_failure_beats_text_and_later_completion() {
+        for (kind, status, error, expected) in [
+            ("response.completed", "failed", Value::Null, "response.failed"),
+            ("response.completed", "cancelled", Value::Null, "response.failed"),
+            ("response.completed", "incomplete", Value::Null, "response.incomplete"),
+            ("response.failed", "failed", Value::Null, "response.failed"),
+            ("response.incomplete", "incomplete", Value::Null, "response.incomplete"),
+            (
+                "response.completed",
+                "completed",
+                json!({"code":"bad_request","message":"bad"}),
+                "response.failed",
+            ),
+        ] {
+            let terminal = json!({"type":kind,"response":{
+                "status":status,"error":error,"usage":{"output_tokens":17},
+                "output":[{"type":"message","content":[{"type":"output_text","text":"partial"}]}]
+            }});
+            let late = json!({"type":"response.completed","response":{"status":"completed"}});
+            let events = run_native(&format!("{PARTIAL}data: {terminal}\n\ndata: {late}\n\n")).await;
+            assert_eq!(events.len(), 2, "{events:?}");
+            assert_eq!(events[1]["type"], expected);
+            assert_eq!(events[1]["response"]["usage"]["output_tokens"], 17);
+            if !error.is_null() {
+                assert_eq!(events[1]["response"]["error"], error);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn native_stream_eof_or_done_without_terminal_fails_with_usage() {
+        let start = json!({"type":"response.in_progress","response":{
+            "id":"resp_test","usage":{"input_tokens":9}
+        }});
+        for tail in ["", "data: [DONE]\n\n", "data: {\"type\":\"response.completed\""] {
+            let events = run_native(&format!("data: {start}\n\n{PARTIAL}{tail}")).await;
+            let last = events.last().unwrap();
+            assert_eq!(last["type"], "response.failed");
+            assert_eq!(last["response"]["error"]["code"], "stream_truncated");
+            assert_eq!(last["response"]["id"], "resp_test");
+            assert_eq!(last["response"]["usage"]["input_tokens"], 9);
+        }
+    }
+
+    #[tokio::test]
+    async fn native_stream_empty_payload_and_blank_text_fail_with_usage() {
+        for content in ["  ".to_string(), encode_compaction_summary(" \n")] {
+            let event = json!({"type":"response.completed","response":{
+                "status":"completed","usage":{"output_tokens":3},"output":[
+                    {"type":"message","content":[{"type":"output_text","text":" \n"}]},
+                    {"type":"compaction","encrypted_content":content}
+                ]
+            }});
+            let events = run_native(&format!("data: {event}")).await;
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0]["type"], "response.failed");
+            let response = &events[0]["response"];
+            assert_eq!(response["error"]["code"], "compaction_summary_empty");
+            assert_eq!(response["usage"]["output_tokens"], 3);
+        }
+    }
+
+    #[tokio::test]
+    async fn native_stream_only_first_completion_generates_an_item() {
+        let event = json!({"type":"response.completed","response":{"usage":{"output_tokens":4}}});
+        let events = run_native(&format!("{PARTIAL}data: {event}\n\ndata: {event}\n\n")).await;
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[1]["item"]["type"], "compaction");
+        assert_eq!(events[2]["type"], "response.completed");
+        assert_eq!(events[2]["response"]["usage"]["output_tokens"], 4);
     }
 
     #[tokio::test]

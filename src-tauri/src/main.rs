@@ -24,6 +24,11 @@ fn prepare_stream_test() -> std::io::Result<()> {
 }
 
 fn main() {
+    // Consume even invalid observer launches before any config or plugin setup.
+    #[cfg(windows)]
+    if cc_switch_lib::dispatch_exit_observer() {
+        return;
+    }
     #[cfg(windows)]
     if cc_switch_lib::STREAM_TEST && prepare_stream_test().is_err() {
         std::process::exit(1);

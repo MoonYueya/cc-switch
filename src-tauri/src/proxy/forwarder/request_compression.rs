@@ -84,6 +84,7 @@ impl RequestForwarder {
             )
         };
         if !compress
+            || extensions.get::<ProcessedLarge>().is_some()
             || body_bytes.len() < MIN_BODY_BYTES
             || headers.contains_key(http::header::CONTENT_ENCODING)
             || self.sends_plain_body()

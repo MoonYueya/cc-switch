@@ -65,9 +65,9 @@ use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use subtle::ConstantTimeEq;
 
-/// 单次代理请求体上限（200 MiB），与路由层 `DefaultBodyLimit` 保持一致。
-/// 主 handler 接收原始 `axum::extract::Request` 时 Axum 不会自动检查 `DefaultBodyLimit`，
-/// 因此读体和解压都必须显式执行同一上限。
+/// 普通代理请求体上限（200 MiB），与路由层 `DefaultBodyLimit` 保持一致。
+/// 原始 Request 由 handler 显式计数。仅原生 Codex Responses 单 zstd 候选可
+/// 进入更大的受限读取路径，传输或解码任一超出普通上限都必须通过大包授权。
 pub(crate) const MAX_REQUEST_BODY_BYTES: usize = 200 * 1024 * 1024;
 
 async fn read_request_body_limited(
@@ -1279,6 +1279,9 @@ impl ResponsesEndpoint {
     }
 }
 
+// Inspection applies the same ceiling independently to wire and decoded bytes.
+const MAX_CANDIDATE_WIRE: usize = super::large_responses::MAX_DECODED;
+
 // Charge allocated capacity, not Content-Length. Small requests use a separate
 // pool and move their entire charge out of it when crossing the threshold.
 const INPUT_UNIT: usize = 64 * 1024;
@@ -1333,29 +1336,38 @@ async fn read_candidate_input(
         if needed > held {
             // Bound reallocations for fragmented uploads. Never wait while
             // holding a partial body or allocate before obtaining its budget.
+            // Don't speculate beyond half the pool: two fragmented legacy
+            // uploads must still fit. Cross that boundary only on actual data.
+            let half = limit / (2 * INPUT_UNIT);
             let cap = if needed <= SMALL_INPUT_UNITS {
                 SMALL_INPUT_UNITS
+            } else if needed <= half {
+                half
             } else {
                 limit.div_ceil(INPUT_UNIT)
             };
-            let units = needed.max(held + held / 2).min(cap);
-            let extra = (units - held) as u32;
+            // Limit speculative headroom on the extended path (16 MiB),
+            // and never fail an upload solely for optional spare capacity.
+            let growth = (held / 2).min(16 * 1024 * 1024 / INPUT_UNIT);
+            let mut units = needed.max(held + growth).min(cap);
+            let mut acquire = |pool: &'static tokio::sync::Semaphore, paid: usize| {
+                pool.try_acquire_many((units - paid) as u32).or_else(|_| {
+                    units = needed;
+                    pool.try_acquire_many((needed - paid) as u32)
+                })
+            };
             if in_small {
-                if let Some(more) = (units <= SMALL_INPUT_UNITS)
-                    .then(|| small.try_acquire_many(extra).ok())
+                if let Some(more) = (needed <= SMALL_INPUT_UNITS)
+                    .then(|| acquire(small, held).ok())
                     .flatten()
                 {
                     input.charge.merge(more);
                 } else {
-                    input.charge = bulk
-                        .try_acquire_many(units as u32)
-                        .map_err(|_| decoder_busy())?;
+                    input.charge = acquire(bulk, 0).map_err(|_| decoder_busy())?;
                     in_small = false;
                 }
             } else {
-                input
-                    .charge
-                    .merge(bulk.try_acquire_many(extra).map_err(|_| decoder_busy())?);
+                input.charge.merge(acquire(bulk, held).map_err(|_| decoder_busy())?);
             }
             input
                 .data
@@ -1366,6 +1378,13 @@ async fn read_candidate_input(
     // Keep the charge through blocking inspection, forwarding and Bytes clones,
     // even if the request future is cancelled before the worker exits.
     Ok(Bytes::from_owner(input))
+}
+
+fn known_small_zstd(wire: &[u8], small: usize) -> bool {
+    wire.len() <= small
+        && zstd::zstd_safe::get_frame_content_size(wire)
+            .is_ok_and(|n| n.is_some_and(|n| n <= small as u64))
+        && zstd::zstd_safe::find_frame_compressed_size(wire) == Ok(wire.len())
 }
 
 async fn handle_responses_for_app(
@@ -1394,7 +1413,15 @@ async fn handle_responses_for_app(
             .and_then(|h| h.to_str().ok())
             .is_some_and(|s| s.trim().eq_ignore_ascii_case("zstd"));
     let body_bytes = if candidate {
-        match read_candidate_input(req_body, MAX_REQUEST_BODY_BYTES, &SMALL_INPUT, &BULK_INPUT)
+        // Declared size can reject early, never grant capacity or skip counting.
+        if headers
+            .get(http::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok()?.parse::<u64>().ok())
+            .is_some_and(|n| n > MAX_CANDIDATE_WIRE as u64)
+        {
+            return Err(ProxyError::RequestBodyTooLarge(MAX_CANDIDATE_WIRE));
+        }
+        match read_candidate_input(req_body, MAX_CANDIDATE_WIRE, &SMALL_INPUT, &BULK_INPUT)
             .await
         {
             Ok(bytes) => bytes,
@@ -1404,10 +1431,7 @@ async fn handle_responses_for_app(
         read_request_body_limited(req_body, MAX_REQUEST_BODY_BYTES).await?
     };
     use super::large_responses::{inspect, InspectError, Inspection};
-    let known_small = candidate
-        && zstd::zstd_safe::get_frame_content_size(&body_bytes)
-            .is_ok_and(|n| n.is_some_and(|n| n <= MAX_REQUEST_BODY_BYTES as u64))
-        && zstd::zstd_safe::find_frame_compressed_size(&body_bytes) == Ok(body_bytes.len());
+    let known_small = candidate && known_small_zstd(&body_bytes, MAX_REQUEST_BODY_BYTES);
     // Streaming encoders often omit the frame size. Decode tiny bodies just
     // once, without competing for a large upload slot. A probe hitting its
     // ceiling is not a rejection: inspect the original, unchanged input.
@@ -1436,13 +1460,11 @@ async fn handle_responses_for_app(
             Ok(result) => result,
             Err(InspectError::Busy) => return Ok(decoder_busy()),
             Err(InspectError::TooLarge) => {
+                log::warn!("[Codex] Large Responses rejected: decoded limit exceeded");
                 // Input already passed the independent compressed limit.
                 return Err(ProxyError::RequestBodyTooLarge(
                     super::large_responses::MAX_DECODED,
                 ));
-            }
-            Err(InspectError::Unsupported) => {
-                return Err(ProxyError::RequestBodyTooLarge(MAX_REQUEST_BODY_BYTES));
             }
             Err(InspectError::InvalidZstd) => {
                 return Err(ProxyError::InvalidRequest(
@@ -1464,26 +1486,46 @@ async fn handle_responses_for_app(
             })?;
             (parsed, bytes)
         }
+        Inspection::NeedsValidation(source) => {
+            let (full, guard) = source.validate().await?;
+            extensions.insert(guard);
+            (full, Bytes::new())
+        }
         Inspection::Large(upload) => {
-            use crate::mode::stack::{decode, Decoded};
-            if !matches!(decode(&app_type, &upload.model), Decoded::Plain) {
-                return Err(ProxyError::RequestBodyTooLarge(MAX_REQUEST_BODY_BYTES));
-            }
-            headers.remove(http::header::CONTENT_ENCODING);
-            headers.remove(http::header::CONTENT_LENGTH);
-            headers.remove(http::header::TRANSFER_ENCODING);
             let projection = super::forwarder::LargeUpload::attach(&mut extensions, upload);
             (projection, Bytes::new())
         }
     };
+    let single_use = extensions.get::<super::forwarder::LargeUpload>().is_some()
+        || extensions
+            .get::<super::large_responses::ProcessedLarge>()
+            .is_some();
+    if single_use {
+        use crate::mode::stack::{decode, Decoded};
+        if !body["model"]
+            .as_str()
+            .is_some_and(|model| matches!(decode(&app_type, model), Decoded::Plain))
+        {
+            log::warn!("[Codex] Large Responses rejected: stack or non-plain model");
+            return Err(ProxyError::InvalidRequest(
+                "Large Responses: stack or non-plain model".into(),
+            ));
+        }
+        headers.remove(http::header::CONTENT_ENCODING);
+        headers.remove(http::header::CONTENT_LENGTH);
+        headers.remove(http::header::TRANSFER_ENCODING);
+    }
     // 换模型触发的回合前压缩：失败后要改发给新模型，先留一份原始请求（都是引用计数或小对象）。
     let preturn_thread = (matches!(app_type, AppType::Codex)
         && responses_endpoint == ResponsesEndpoint::Responses)
         .then(|| codex_preturn_reroute::switch_compaction_thread(&body, &headers))
         .flatten();
     // A single-use upload has no replay bytes for the previous-model fallback.
-    if preturn_thread.is_some() && extensions.get::<super::forwarder::LargeUpload>().is_some() {
-        return Err(ProxyError::RequestBodyTooLarge(MAX_REQUEST_BODY_BYTES));
+    if preturn_thread.is_some() && single_use {
+        log::warn!("[Codex] Large Responses rejected: pre-turn replay required");
+        return Err(ProxyError::InvalidRequest(
+            "Large Responses: pre-turn replay required".into(),
+        ));
     }
     let preturn_switch = preturn_thread.map(|thread_id| PreturnSwitchReplay {
         thread_id,
@@ -1536,12 +1578,6 @@ async fn handle_responses_for_app(
                 stack,
             )
             .await?;
-            let tool_context = transform_codex_chat::build_codex_tool_context_from_request(&body);
-            // Captured before forwarding: the flat-name →
-            // {namespace, name} map used to restore the native Responses upstream's
-            // function-call names (see the namespace-restore dispatch below).
-            let namespace_restore_map =
-                transform_codex_responses_namespace::namespace_restore_map(&body);
 
             let forwarder = ctx.create_forwarder(&state);
             match forwarder
@@ -1556,12 +1592,7 @@ async fn handle_responses_for_app(
                 )
                 .await
             {
-                Ok(result) => ForwardedResponses {
-                    ctx,
-                    result,
-                    tool_context,
-                    namespace_restore_map,
-                },
+                Ok(result) => ForwardedResponses { ctx, result },
                 Err(mut err) => {
                     if let Some(provider) = err.provider.take() {
                         ctx.provider = provider;
@@ -1595,12 +1626,11 @@ async fn handle_responses_for_app(
             }
         }
     };
-    let ForwardedResponses {
-        mut ctx,
-        mut result,
-        tool_context: codex_tool_context,
-        namespace_restore_map,
-    } = forwarded;
+    let ForwardedResponses { mut ctx, mut result } = forwarded;
+    let super::forwarder::ResponsesTools {
+        context: codex_tool_context,
+        namespaces,
+    } = result.responses_tools.map(|tools| *tools).unwrap_or_default();
     // V2 压缩回合走的是普通 `/responses`；`/responses/compact` 原样透传。
     let compaction_request = responses_endpoint == ResponsesEndpoint::Responses
         && codex_tool_context.is_compaction_request();
@@ -1663,10 +1693,7 @@ async fn handle_responses_for_app(
     // OpenCode-Muse), xAI argument/schema compatibility, and/or Grok Build
     // fields Grok CLI deserializes as required (annotations, arguments,
     // sequence_number).
-    let restore_namespaces = super::providers::provider_needs_responses_namespace_flatten(
-        &ctx.provider,
-        ctx.outbound_model.as_deref(),
-    );
+    let restore_namespaces = namespaces.is_some();
     let xai_sanitize = super::providers::provider_needs_xai_responses_sanitize(
         &ctx.provider,
         ctx.outbound_model.as_deref(),
@@ -1687,7 +1714,7 @@ async fn handle_responses_for_app(
             &state,
             is_stream,
             connection_guard,
-            namespace_restore_map,
+            namespaces.unwrap_or_default(),
             rewrite_options,
         )
         .await;
@@ -1726,14 +1753,10 @@ struct PreturnSwitchReplay {
     bytes: Bytes,
 }
 
-/// 一次 `/responses` 请求转发成功后，接着处理响应要用的东西。改投过的话，都是按新模型那份
-/// 请求算的。
+/// 响应上下文只来自成功的那次转发（含改投）。
 struct ForwardedResponses {
     ctx: RequestContext,
     result: ForwardResult,
-    tool_context: transform_codex_chat::CodexToolContext,
-    namespace_restore_map:
-        std::collections::HashMap<String, transform_codex_responses_namespace::NamespacedName>,
 }
 
 /// 失败的那次回合前压缩：日志标签，以及它发给了谁（解析模型时就被拒的没有）。
@@ -1816,8 +1839,6 @@ async fn reroute_preturn_switch_compaction(
         ctx.provider.name
     );
 
-    let tool_context = transform_codex_chat::build_codex_tool_context_from_request(&body);
-    let namespace_restore_map = transform_codex_responses_namespace::namespace_restore_map(&body);
     // 重试时从字节重建请求体，所以字节也要是改过的这一份。
     let bytes = Bytes::from(serde_json::to_vec(&body).ok()?);
     let forwarder = ctx.create_forwarder(state);
@@ -1833,12 +1854,7 @@ async fn reroute_preturn_switch_compaction(
         )
         .await;
     match outcome {
-        Ok(result) => Some(ForwardedResponses {
-            ctx,
-            result,
-            tool_context,
-            namespace_restore_map,
-        }),
+        Ok(result) => Some(ForwardedResponses { ctx, result }),
         Err(mut err) => {
             if let Some(provider) = err.provider.take() {
                 ctx.provider = provider;
@@ -3442,6 +3458,7 @@ fn codex_proxy_error_code(error: &ProxyError) -> &'static str {
         | ProxyError::BindFailed(_)
         | ProxyError::StopTimeout
         | ProxyError::StopFailed(_)
+        | ProxyError::LargeBodyBusy
         | ProxyError::RequestBodyTooLarge(_)
         | ProxyError::ResponseBodyTooLarge(_) => "cc_switch_proxy_error",
     }
@@ -7722,6 +7739,7 @@ mod agy_model_list_tests {
 mod stack_tests {
     //! Stack 模型的入口：解不出来的带前缀 id 按客户端协议报错，不回落到默认路由；
     //! `/v1/models` 按请求方返回各自的形状。
+    include!("large_response_parity_tests.rs");
     use super::*;
     use crate::database::Database;
     use std::sync::Arc;
@@ -8026,6 +8044,49 @@ mod stack_tests {
     }
 
     #[tokio::test]
+    async fn large_responses_wire_single_frame_and_declared_boundary() {
+        let plain = br#"{"model":"m","input":"x"}"#;
+        let wire = zstd::bulk::compress(plain, 1).unwrap();
+        assert!(wire.len() > plain.len());
+        assert!(known_small_zstd(&wire, wire.len()));
+        assert!(!known_small_zstd(&wire, plain.len()));
+        assert_eq!(MAX_CANDIDATE_WIRE, 419_430_400);
+        let req = http::Request::post("/v1/responses")
+            .header("content-encoding", "zstd")
+            .header("content-length", MAX_CANDIDATE_WIRE + 1)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let res = handle_responses(State(proxy_state()), req).await.into_response();
+        assert_eq!(res.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[tokio::test]
+    async fn large_responses_wire_growth_preserves_two_fragmented_half_uploads() {
+        use axum::body::Body;
+        use tokio::sync::Semaphore;
+        const HALF: usize = 32;
+        const LIMIT: usize = 2 * HALF * INPUT_UNIT;
+        static SMALL: Semaphore = Semaphore::const_new(SMALL_INPUT_UNITS);
+        static BULK: Semaphore = Semaphore::const_new(2 * HALF);
+        let read = |size: usize| {
+            let chunks = (0..size).step_by(INPUT_UNIT).map(move |offset| {
+                Ok::<_, std::io::Error>(vec![0; INPUT_UNIT.min(size - offset)])
+            });
+            read_candidate_input(Body::from_stream(futures::stream::iter(chunks)), LIMIT, &SMALL, &BULK)
+        };
+        let a = read(LIMIT / 2).await.unwrap();
+        let b = read(LIMIT / 2).await.unwrap();
+        assert_eq!(BULK.available_permits(), 0);
+        drop((a, b));
+        let full = read(LIMIT).await.unwrap();
+        assert_eq!(BULK.available_permits(), 0);
+        drop(full);
+        assert_eq!(read(LIMIT + 1).await.unwrap_err().status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(BULK.available_permits(), 2 * HALF);
+        assert_eq!(SMALL.available_permits(), SMALL_INPUT_UNITS);
+    }
+
+    #[tokio::test]
     async fn large_responses_candidate_input_refunds_cancelled_and_oversize_streams() {
         use axum::body::Body;
         use tokio::sync::Semaphore;
@@ -8143,6 +8204,7 @@ mod stack_tests {
         let mut child = Receiver(
             node.arg(fixture)
                 .arg("--serve")
+                .arg("--reject-request=8")
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .spawn()
@@ -8218,15 +8280,472 @@ mod stack_tests {
             assert_eq!(row["spoolEmpty"], true);
             drop(crate::proxy::large_responses::occupy_upload_slots());
         }
+        size_parity::fleet_extended_cases(&state, &mut provider, &mut next).await;
         drop(child.0.stdin.take());
         assert_eq!(
             next(),
-            json!({"event":"done","requests":3,"calls":3,"spoolEmpty":true})
+            json!({"event":"done","requests":8,"calls":8,"spoolEmpty":true})
         );
         assert!(child.0.wait().unwrap().success());
     }
 
+    #[test]
+    fn large_responses_skip_chat_tool_copies_but_keep_namespace_restore() {
+        let body = json!({
+            "tools": [{"type":"namespace", "name":"fs", "tools":[{
+                "type":"function", "name":"read",
+                "parameters":{"type":"object", "description":"x".repeat(64 * 1024)}
+            }]}],
+            "input": [{"type":"additional_tools", "tools":[{
+                "type":"function", "name":"lookup", "parameters":{"type":"object"}
+            }]}]
+        });
+        use crate::proxy::forwarder::{CodexUpstreamFormat::*, ResponsesTools};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut provider = large_loopback_provider(listener.local_addr().unwrap().to_string());
+        provider.meta = Some(serde_json::from_value(json!({"providerType":"xai_oauth"})).unwrap());
+        let native = ResponsesTools::capture(&body, NativeResponses, &provider).unwrap();
+        let names = native.namespaces.unwrap();
+        let native = native.context;
+        assert!(native.chat_tools().is_empty());
+        assert!(native.lookup_chat_name("lookup").is_none());
+        assert!(!native.is_compaction_request());
+        assert_eq!(names["fs__read"].namespace, "fs");
+        assert_eq!(names["fs__read"].name, "read");
+
+        let ordinary = ResponsesTools::capture(&body, ChatCompletions, &provider).unwrap();
+        assert!(ordinary.namespaces.is_none());
+        assert_eq!(ordinary.context.chat_tools().len(), 2);
+        assert!(ordinary.context.lookup_chat_name("lookup").is_some());
+        assert!(!ordinary.context.is_compaction_request());
+
+        // A late trigger must survive alongside both kinds of tool declaration.
+        let mut trigger = body;
+        trigger["input"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"type":"compaction_trigger"}));
+        for format in [NativeResponses, ChatCompletions, Anthropic, GeminiNative] {
+            let tools = ResponsesTools::capture(&trigger, format, &provider).unwrap();
+            assert!(tools.context.is_compaction_request());
+            if format == NativeResponses {
+                assert_eq!(tools.namespaces.as_ref(), Some(&names));
+                assert!(tools.context.chat_tools().is_empty());
+            } else {
+                assert_eq!(tools.context.chat_tools().len(), 2);
+            }
+        }
+        trigger["tools"][0]["name"] = json!("n".repeat(4096));
+        for format in [NativeResponses, ChatCompletions, Anthropic, GeminiNative] {
+            assert!(ResponsesTools::capture(&trigger, format, &provider).is_err());
+        }
+        provider.meta = None;
+        let fallback = ResponsesTools::capture(&trigger, NativeResponses, &provider).unwrap();
+        assert!(fallback.context.is_compaction_request());
+        assert!(fallback.context.chat_tools().is_empty());
+        assert!(fallback.namespaces.is_none());
+    }
+
     #[tokio::test]
+    #[serial_test::serial(large_responses)]
+    async fn large_responses_privacy_filters_full_history_once() {
+        check_large_privacy(false, false).await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(large_responses)]
+    async fn large_responses_unprojectable_history_requires_opt_in_and_privacy() {
+        check_large_privacy(true, false).await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(large_responses)]
+    async fn large_responses_native_mixed_tools_redact_results_once() {
+        check_large_privacy(true, true).await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(large_responses)]
+    async fn large_responses_reject_images_hidden_in_projected_tool_outputs_before_send() {
+        use crate::proxy::forwarder::{ForwardBody, LargeUpload};
+        use crate::proxy::large_responses::{inspect, Inspection};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut provider = large_loopback_provider(listener.local_addr().unwrap().to_string());
+        provider.settings_config["modelCatalog"] = json!({"models":[{
+            "model":"gpt-5.4", "inputModalities":["text", "audio"]
+        }]});
+        let state = proxy_state();
+        state.db.set_rectifier_config(&RectifierConfig {
+            request_media_heuristic: false,
+            ..Default::default()
+        }).unwrap();
+        let (record, received) = std::sync::mpsc::channel();
+        let app = axum::Router::new().fallback(move || {
+            record.send(()).unwrap();
+            async { StatusCode::BAD_GATEWAY }
+        });
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let url = format!("data:image/png;base64,{}", "A".repeat(12 * 1024));
+        let serialized = json!({"content":[{"type":"input_image", "image_url":&url}]}).to_string();
+        for (wire, output) in [(true, url), (false, serialized)] {
+            provider.meta = Some(serde_json::from_value(json!({
+                "allowLargeCodexResponses":true, "acceptZstdCodexResponses":wire
+            })).unwrap());
+            state.db.save_provider(&AppType::Codex, &provider).unwrap();
+            state.db.set_current_provider(&AppType::Codex, &provider.id).unwrap();
+
+            // Put the 200 MiB padding in user text, not in the image or another tool output.
+            let mut prefix = PREFIX.strip_suffix(b"\"").unwrap().to_vec();
+            serde_json::to_writer(&mut prefix, &output).unwrap();
+            prefix.extend_from_slice(br#"},{"role":"user","content":""#);
+            let compressed = large_history_with_prefix(&prefix, &vec![b'x'; 1024 * 1024]);
+            let Inspection::Large(source) = inspect(compressed).await.unwrap() else {
+                panic!("expected a projectable history");
+            };
+            let mut extensions = http::Extensions::new();
+            let body = LargeUpload::attach(&mut extensions, source);
+            assert!(!crate::proxy::media_sanitizer::contains_image_blocks(&body));
+            let headers = http::HeaderMap::new();
+            let ctx = RequestContext::new(
+                &state, &body, &headers, AppType::Codex, "Codex", "codex", None,
+            )
+            .await
+            .unwrap();
+            assert!(!ctx.privacy_filter_config.enabled);
+            assert!(!ctx.rectifier_config.request_media_heuristic);
+            let result = ctx
+                .create_forwarder(&state)
+                .forward_with_retry(
+                    &AppType::Codex,
+                    http::Method::POST,
+                    "/responses",
+                    ForwardBody::from_parsed(body, Bytes::new()),
+                    headers,
+                    extensions,
+                    ctx.get_providers(),
+                )
+                .await;
+            assert_eq!(received.try_iter().count(), 0);
+            let error = result.err().expect("expected a local media rejection").error;
+            assert!(matches!(error, ProxyError::InvalidRequest(reason)
+                if reason == "Large Responses: cannot replace media in history"));
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(large_responses)]
+    async fn large_responses_private_state_never_reaches_loopback() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut provider = large_loopback_provider(listener.local_addr().unwrap().to_string());
+        provider.meta = Some(serde_json::from_value(json!({
+            "allowLargeCodexResponses":true, "acceptZstdCodexResponses":true
+        })).unwrap());
+        let state = proxy_state();
+        state.db.save_provider(&AppType::Codex, &provider).unwrap();
+        state.db.set_current_provider(&AppType::Codex, &provider.id).unwrap();
+        let (record, received) = std::sync::mpsc::channel();
+        let app = axum::Router::new().fallback(move || {
+            record.send(()).unwrap();
+            async { StatusCode::BAD_GATEWAY }
+        });
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        for (item, diagnosis) in [
+            (
+                json!({"type":"reasoning","encrypted_content":format!("ccswitch-anthropic-thinking-v1:{}", "x".repeat(100_000))}),
+                "input[0]: unsupported local state item",
+            ),
+            (
+                json!({"type":"compaction","encrypted_content":"ccswitch-compaction-v1:YQ=="}),
+                "input[0]: invalid local compaction summary",
+            ),
+            (
+                json!({"type":"compaction_trigger","extra":{"type":"compaction_trigger"}}),
+                "input[0]: compaction trigger requires rewrite",
+            ),
+            (
+                json!({"type":"agent_message","content":[
+                    {"type":"encrypted_content","text":"ccswitch-unknown:synthetic_secret"}
+                ]}),
+                "input[0].content[0]: unsupported local state envelope",
+            ),
+            (
+                json!({"type":"function_call","name":"lookup","call_id":"c0",
+                    "arguments":json!({"nested":{"type":"function_call",
+                        "arguments":r#"{"\u005fsynthetic":1}"#
+                    }}).to_string()}),
+                "input[0]: private or duplicate JSON field",
+            ),
+            (
+                json!({"type":"function_call_output","call_id":"synthetic_call","output":{
+                    "content":[{"type":"synthetic_block","synthetic_key":{
+                        "encrypted_content":"ccswitch-unknown:synthetic_secret"
+                    }}]
+                }}),
+                "input[0].output.content[0]: unsupported local state envelope",
+            ),
+        ] {
+            let prefix = std::str::from_utf8(PREFIX).unwrap().replace(
+                r#""input":["#, &format!(r#""input":[{item},"#),
+            );
+            let compressed = large_history_with_prefix(prefix.as_bytes(), &vec![b'~'; 1024 * 1024]);
+            let req = http::Request::post("/v1/responses")
+                .header("content-encoding", "zstd")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(compressed))
+                .unwrap();
+            let result = handle_responses(State(state.clone()), req).await.into_response();
+            assert_eq!(result.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(received.try_iter().count(), 0);
+            let (_, error) = json_of(result).await;
+            let message = error["error"]["message"].as_str().unwrap();
+            assert!(message.ends_with(&format!("Large Responses: {diagnosis}")));
+            assert!(!error.to_string().contains("synthetic"));
+            assert!(!error.to_string().contains("ccswitch-"));
+        }
+        server.abort();
+    }
+
+    fn mixed_tools() -> Value {
+        json!([
+            {"type":"custom","name":"apply_patch","description":"patch","format":{"type":"grammar","syntax":"lark","definition":"x"}},
+            {"type":"tool_search","execution":"client","parameters":null},
+            {"type":"web_search","external_web_access":true,"filters":{"allowed_domains":["example.com"]},"user_location":null},
+            {"type":"namespace","name":"mcp__fs__","tools":[
+                {"type":"function","name":"read","strict":null,"parameters":{"type":"object"}},
+                {"type":"custom","name":"write","description":null},
+                {"type":"namespace","name":"inner","tools":[{"type":"tool_search"}]}
+            ]}
+        ])
+    }
+
+    fn extended_history() -> Vec<Value> {
+        vec![
+            // Keep the native opaque record below as a control for the local one.
+            json!({"type":"reasoning","summary":[],"content":null,"encrypted_content":null}),
+            json!({"type":"item_reference","id":"msg_ref"}),
+            json!({"type":"compaction","encrypted_content":"opaque-native-payload"}),
+            json!({"role":"assistant","content":[{"type":"output_text","text":"ok","annotations":[{"type":"file_citation","index":1}]}]}),
+            json!({"type":"future_record","payload":{"nested":["note alice@example.com"]}}),
+            json!({"type":"function_call","name":"view","call_id":"view1","arguments":"{}"}),
+            json!({"role":"developer","content":"notice"}),
+            json!({"type":"function_call_output","call_id":"view1","output":[
+                {"type":"input_image","image_url":"data:image/png;base64,YQ==","file_id":null},
+                {"type":"input_text","text":"visible alice@example.com"},
+                {"type":"future_block","data":{"caption":"caption alice@example.com"}},
+                {"type":"tool_reference","name":"view"}
+            ]}),
+            crate::proxy::providers::codex_compaction::compaction_output_item(
+                "preserved start alice@example.com preserved end\n第二行",
+            ),
+        ]
+    }
+
+    async fn check_large_privacy(fallback: bool, mixed: bool) {
+        use crate::proxy::large_responses::occupy_processing_slot;
+        use futures::StreamExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut provider = large_loopback_provider(listener.local_addr().unwrap().to_string());
+        let (record, received) = std::sync::mpsc::channel();
+        let reject = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let app = axum::Router::new().fallback(move |req: axum::extract::Request| {
+            let record = record.clone();
+            let reject = reject.swap(false, std::sync::atomic::Ordering::SeqCst);
+            async move {
+                record.send(()).unwrap();
+                assert!(!req.headers().contains_key("content-encoding"));
+                let len: usize = req.headers()["content-length"]
+                    .to_str()
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                let mut stream = req.into_body().into_data_stream();
+                // Remove only the synthetic padding, not a second 200 MiB allocation.
+                let mut small = Vec::new();
+                let mut padding = 0;
+                while let Some(chunk) = stream.next().await {
+                    let chunk = chunk.unwrap();
+                    let before = small.len();
+                    small.extend(chunk.iter().copied().filter(|b| *b != b'~'));
+                    padding += chunk.len() - (small.len() - before);
+                    assert!(small.len() < if fallback { 128 * 1024 } else { 16384 });
+                }
+                assert_eq!(padding, MAX_REQUEST_BODY_BYTES);
+                assert_eq!(len, padding + small.len());
+                assert!(occupy_processing_slot().is_none());
+                assert!(!String::from_utf8_lossy(&small).contains("alice@example.com"));
+                let body: Value = serde_json::from_slice(&small).unwrap();
+                assert!(body["instructions"].as_str().unwrap().starts_with("keep "));
+                assert!(body["input"][1]["content"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with(" end"));
+                let shift = if mixed {
+                    let mut expected = extended_history();
+                    let actual = &body["input"].as_array().unwrap()[7..7 + expected.len()];
+                    // The ordinary native route defers the developer notice until
+                    // view1's output (also checked against loopback in size_parity).
+                    expected.swap(6, 7);
+                    for (idx, path, prefix) in [(4,"/payload/nested/0","note "), (6,"/output/1/text","visible "), (6,"/output/2/data/caption","caption ")] {
+                        let text = actual[idx].pointer(path).unwrap().as_str().unwrap();
+                        assert!(text.starts_with(prefix) && text.len() > prefix.len());
+                        *expected[idx].pointer_mut(path).unwrap() = json!(text);
+                    }
+                    assert!(!String::from_utf8_lossy(&small).contains("ccswitch-"));
+                    let text = actual[8]["content"][0]["text"].as_str().unwrap();
+                    let (_, tail) = text.split_once("preserved start ").unwrap();
+                    let masked = tail.strip_suffix(" preserved end\n第二行").unwrap();
+                    assert!(!masked.is_empty());
+                    expected[8] = crate::proxy::providers::codex_compaction::own_compaction_message(
+                        &format!("preserved start {masked} preserved end\n第二行"),
+                    );
+                    assert_eq!(actual, expected.as_slice());
+                    5 + expected.len()
+                } else { 0 };
+                assert_eq!(body["input"][3 + shift]["output"], "");
+                assert_eq!(body["input"][5 + shift]["content"], "again");
+                if mixed {
+                    assert!(len > MAX_REQUEST_BODY_BYTES);
+                    assert_eq!(&body["tools"].as_array().unwrap()[1..], mixed_tools().as_array().unwrap());
+                    assert_eq!(body["tool_choice"], json!({"type":"custom","name":"apply_patch"}));
+                    assert_eq!(body["input"][2]["input"], "raw patch");
+                    assert!(body["input"][3]["output"].as_str().unwrap().starts_with("patch result "));
+                    assert_eq!(body["input"][5]["tools"], mixed_tools());
+                    assert_eq!(body["input"][6]["action"]["query"], "lookup");
+                }
+                if fallback {
+                    assert_eq!(body["service_tier"], "priority");
+                    assert_eq!(body["input"][2 + shift]["arguments"], json!({"q":"z".repeat(70000)}).to_string());
+                }
+                if reject {
+                    (StatusCode::UNSUPPORTED_MEDIA_TYPE, "synthetic rejection").into_response()
+                } else {
+                    Json(json!({"id":"resp_mock", "object":"response", "model":"gpt-5.4", "status":"completed", "output":[]})).into_response()
+                }
+            }
+        });
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let state = proxy_state();
+        let mut prompt = state.db.get_system_prompt_config().unwrap();
+        prompt.enabled = true;
+        prompt.capture_enabled = true;
+        state.db.set_system_prompt_config(&prompt).unwrap();
+        let mut filter = state.db.get_privacy_filter_config().unwrap();
+        filter.enabled = true;
+        filter.filter_tool_results = mixed;
+        state.db.set_privacy_filter_config(&filter).unwrap();
+        let prefix = std::str::from_utf8(PREFIX)
+            .unwrap()
+            .replace(
+                r#""instructions":"test""#,
+                r#""instructions":"keep alice@example.com""#,
+            )
+            .replace(
+                r#""content":"lookup""#,
+                &format!(r#""content":"{} alice@example.com end""#, "a".repeat(4096)),
+            );
+        let prefix = if fallback {
+            prefix
+                .replace(
+                    r#""store":false"#,
+                    r#""store":false,"service_tier":"priority""#,
+                )
+                .replace(
+                    r#""arguments":"{}""#,
+                    &format!(
+                        r#""arguments":{}"#,
+                        json!(json!({"q":"z".repeat(70000)}).to_string())
+                    ),
+                )
+        } else {
+            prefix
+        };
+        let prefix = if mixed {
+            let mut body: Value = serde_json::from_str(&format!("{prefix}\"}}]}}")).unwrap();
+            body["tools"].as_array_mut().unwrap().extend(mixed_tools().as_array().unwrap().iter().cloned());
+            body["tool_choice"] = json!({"type":"custom","name":"apply_patch"});
+            body["input"].as_array_mut().unwrap().splice(2..2, [
+                json!({"type":"custom_tool_call","call_id":"patch","name":"apply_patch","input":"raw patch","namespace":null}),
+                json!({"type":"custom_tool_call_output","call_id":"patch","output":"patch result alice@example.com"}),
+                json!({"type":"tool_search_call","execution":"client","call_id":"s","arguments":{"query":"read"}}),
+                json!({"type":"tool_search_output","execution":"client","call_id":"s","tools":mixed_tools()}),
+                json!({"type":"web_search_call","status":"completed","action":{"type":"search","query":"lookup","sources":null}}),
+            ]);
+            body["input"].as_array_mut().unwrap().splice(7..7, extended_history());
+            let mut items = body.as_object_mut().unwrap().remove("input").unwrap();
+            items.as_array_mut().unwrap().pop();
+            let mut prefix = body.to_string();
+            prefix.pop();
+            prefix.push_str(r#","input":"#);
+            prefix.push_str(&items.to_string());
+            prefix.pop();
+            prefix.push_str(r#",{"type":"function_call_output","call_id":"c1","output":""#);
+            prefix
+        } else { prefix };
+        let compressed = large_history_with_prefix(prefix.as_bytes(), &vec![b'~'; 1024 * 1024]);
+        if fallback {
+            use crate::proxy::large_responses::{inspect, Inspection};
+            assert!(matches!(
+                inspect(compressed.clone()).await,
+                Ok(Inspection::NeedsValidation(_))
+            ));
+            state.db.save_provider(&AppType::Codex, &provider).unwrap();
+            state
+                .db
+                .set_current_provider(&AppType::Codex, &provider.id)
+                .unwrap();
+            let req = http::Request::post("/v1/responses")
+                .header("content-encoding", "zstd")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(compressed.clone()))
+                .unwrap();
+            let result = handle_responses(State(state.clone()), req)
+                .await
+                .into_response();
+            assert_eq!(result.status(), StatusCode::PAYLOAD_TOO_LARGE);
+            assert_eq!(received.try_iter().count(), 0);
+            assert!(occupy_processing_slot().is_some());
+        }
+        for (wire, busy) in [(true, true), (true, false), (false, false)] {
+            provider.meta = Some(
+                serde_json::from_value(json!({
+                    "allowLargeCodexResponses":true, "acceptZstdCodexResponses":wire
+                }))
+                .unwrap(),
+            );
+            state.db.save_provider(&AppType::Codex, &provider).unwrap();
+            state
+                .db
+                .set_current_provider(&AppType::Codex, &provider.id)
+                .unwrap();
+            let _held = busy.then(|| occupy_processing_slot().unwrap());
+            let req = http::Request::post("/v1/responses")
+                .header("content-encoding", "zstd")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(compressed.clone()))
+                .unwrap();
+            let result = handle_responses(State(state.clone()), req)
+                .await
+                .into_response();
+            assert_eq!(
+                result.status(),
+                if busy {
+                    StatusCode::SERVICE_UNAVAILABLE
+                } else if wire {
+                    StatusCode::UNSUPPORTED_MEDIA_TYPE
+                } else {
+                    StatusCode::OK
+                }
+            );
+            assert_eq!(received.try_iter().count(), usize::from(!busy));
+            assert_eq!(occupy_processing_slot().is_some(), !busy);
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(large_responses)]
     async fn large_responses_provider_opt_in_streams_exact_decoded_bytes() {
         use futures::StreamExt;
         use std::io::Write;
@@ -8330,12 +8849,17 @@ mod stack_tests {
                 .body(axum::body::Body::from(compressed.clone()))
                 .unwrap()
         };
+        // Anthropic-only policies must not block either native Codex fast path.
+        let mut prompt = state.db.get_system_prompt_config().unwrap();
+        prompt.enabled = true;
+        prompt.capture_enabled = true;
+        state.db.set_system_prompt_config(&prompt).unwrap();
         for (enabled, privacy, chat, wire) in [
             (false, false, false, false),
             (false, false, false, true),
-            (true, true, false, false),
+            (false, true, false, false),
             (true, false, true, false),
-            (true, true, false, true),
+            (true, true, true, true),
             (true, false, true, true),
             (true, false, false, false),
         ] {
@@ -8367,10 +8891,12 @@ mod stack_tests {
             let result = handle_responses(State(state.clone()), req())
                 .await
                 .into_response();
-            let expected = if enabled && !privacy && !chat {
-                StatusCode::OK
-            } else {
+            let expected = if !enabled {
                 StatusCode::PAYLOAD_TOO_LARGE
+            } else if chat {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::OK
             };
             let status = result.status();
             let response = axum::body::to_bytes(result.into_body(), 4096)
@@ -8476,8 +9002,9 @@ mod stack_tests {
         let (_, after) = rest.split_once("\"tools\":").unwrap();
         for (candidate, header) in [
             (duplicate, None),
+            (prefix.replace(r#""content":"lookup""#, r#""content":[{"type":"input_text","text":false,"synthetic_private_marker":{"signature":"ccswitch-unknown:synthetic_value"}}]"#), None),
             (
-                format!(r#"{before}"client_metadata":{{"originator":7}},"tools":{after}"#),
+                format!(r#"{before}"client_metadata":{{"originator":7,"_private":true}},"tools":{after}"#),
                 None,
             ),
             (
@@ -8495,6 +9022,7 @@ mod stack_tests {
             assert_ne!(candidate.as_bytes(), PREFIX);
             let mut request =
                 make_request(large_history_with_prefix(candidate.as_bytes(), &block).to_vec());
+            let expected = StatusCode::BAD_REQUEST;
             if let Some(value) = header {
                 request
                     .headers_mut()
@@ -8503,7 +9031,13 @@ mod stack_tests {
             let rejected = handle_responses(State(state.clone()), request)
                 .await
                 .into_response();
-            assert_eq!(rejected.status(), StatusCode::PAYLOAD_TOO_LARGE);
+            assert_eq!(rejected.status(), expected);
+            if candidate.contains("synthetic_private_marker") {
+                let bytes = axum::body::to_bytes(rejected.into_body(), 4096).await.unwrap();
+                let error = std::str::from_utf8(&bytes).unwrap();
+                assert!(error.contains("input[1].content[0]: unsupported local state envelope"));
+                assert!(!error.contains("synthetic"));
+            }
         }
         assert_eq!(hits.load(Ordering::SeqCst), 1);
         // Two concatenated frames exceed the decoded ceiling but fit the input budget.
@@ -8523,6 +9057,14 @@ mod stack_tests {
         assert_eq!(wire_hits.load(Ordering::SeqCst), 2);
         assert_eq!(received.try_iter().count(), 2); // legacy requests only
 
+        // A long plain tool result is neither JSON nor a data URL. Even under
+        // an explicit no-image policy it must keep both low-memory wire paths.
+        provider.settings_config["modelCatalog"] = json!({"models":[{
+            "model":"gpt-5.4", "inputModalities":["text"]
+        }]});
+        assert!(crate::proxy::media_sanitizer::model_rejects_images(&provider, "gpt-5.4", false));
+        state.db.save_provider(&AppType::Codex, &provider).unwrap();
+        let _busy = crate::proxy::large_responses::occupy_processing_slot().unwrap();
         // Widen only the streaming window descriptor; decoded bytes stay identical.
         let mut wide = compressed.to_vec();
         wide[5] = 0x70;

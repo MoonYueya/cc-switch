@@ -690,7 +690,7 @@ pub fn strip_codex_hosted_web_search(body: &mut JsonValue) -> bool {
 /// Codex 客户端私有、第三方原生 Responses 网关普遍不认识的 `include` 标记。Codex 0.163+
 /// 起随请求下发（#8996 / #9042），ChatGPT 后端之外的网关会拿它整条 400。只删这一项，
 /// 其余标记原样保留。
-const CODEX_PRIVATE_INCLUDE_MARKERS: &[&str] = &["output.encrypted_content"];
+pub(crate) const CODEX_PRIVATE_INCLUDE_MARKERS: &[&str] = &["output.encrypted_content"];
 
 /// 去掉 `include` 里的 Codex 私有标记：去完为空时整个键删掉；缺键、非数组、非对象
 /// 请求一律不动；数组里的非字符串项原样留着。返回是否改了请求。和 xAI 侧的白名单各管
@@ -829,7 +829,14 @@ pub fn strip_codex_openai_only_request_fields(body: &mut JsonValue) -> bool {
             changed |= item
                 .remove("internal_chat_message_metadata_passthrough")
                 .is_some();
-            let item_type = item.get("type").and_then(JsonValue::as_str);
+            // Responses 的简写消息省略 type；不能把其他无类型记录也当成消息。
+            let item_type = match item.get("type") {
+                None if item.get("role").is_some_and(JsonValue::is_string)
+                    && item
+                        .get("content")
+                        .is_some_and(|v| v.is_string() || v.is_array()) => Some("message"),
+                kind => kind.and_then(JsonValue::as_str),
+            };
             let drops_encrypted_content = item_type
                 .is_some_and(|t| CODEX_OPENAI_ONLY_ENCRYPTED_CONTENT_ITEM_TYPES.contains(&t));
             let is_function_call = item_type == Some("function_call");

@@ -14,6 +14,7 @@ mod response_check;
 mod send;
 
 use super::hyper_client::{ProxyResponse, MAX_RESPONSE_BODY_BYTES};
+use super::large_responses::ProcessedLarge;
 use super::{
     body_filter::filter_private_params_with_whitelist,
     content_encoding::{decompress_body_with_limit, get_content_encoding},
@@ -72,7 +73,8 @@ pub use request_body::ForwardBody;
 /// share a single source; the projection must never become the wire body.
 #[derive(Clone)]
 pub(super) struct LargeUpload {
-    projection: Value,
+    projection: Arc<Value>,
+    may_hide_tool_media: bool,
     source: Arc<std::sync::Mutex<Option<super::large_responses::LargeBody>>>,
 }
 
@@ -82,9 +84,11 @@ struct PreserveLargeZstd;
 
 impl LargeUpload {
     pub(super) fn attach(ext: &mut Extensions, source: super::large_responses::LargeBody) -> Value {
-        let projection = source.projection.clone();
+        let mut source = source;
+        let projection = source.projection.take();
         ext.insert(Self {
-            projection: projection.clone(),
+            projection: Arc::new(projection.clone()),
+            may_hide_tool_media: source.may_hide_tool_media,
             source: Arc::new(std::sync::Mutex::new(Some(source))),
         });
         projection
@@ -94,6 +98,23 @@ impl LargeUpload {
         ProxyError::RequestBodyTooLarge(super::handlers::MAX_REQUEST_BODY_BYTES)
     }
 
+    fn take(&self) -> Result<super::large_responses::LargeBody, ProxyError> {
+        self.source
+            .lock()
+            .map_err(|_| Self::denied())?
+            .take()
+            .ok_or_else(Self::denied)
+    }
+
+    /// Consume the only frame and pin its processing slot through the send.
+    /// No projection marker survives a successful transition.
+    async fn materialize(extensions: &mut Extensions) -> Result<Value, ProxyError> {
+        let source = extensions.remove::<Self>().ok_or_else(Self::denied)?.take()?;
+        let (body, guard) = source.into_json().await?;
+        extensions.insert(guard);
+        Ok(body)
+    }
+
     fn allowed(provider: &Provider) -> bool {
         provider.meta.as_ref().is_some_and(|meta| {
             meta.allow_large_codex_responses == Some(true)
@@ -101,8 +122,7 @@ impl LargeUpload {
                 && meta.upstream_stream_mode.is_none()
                 && meta.is_full_url != Some(true)
         }) && !provider.is_codex_oauth()
-            && !provider.is_xai_oauth()
-            && !provider.is_github_copilot()
+            && !provider.uses_proxy_injected_oauth()
             && !super::providers::is_codex_official_provider(provider)
             && !is_bedrock_provider(provider)
     }
@@ -125,7 +145,55 @@ pub enum CodexUpstreamFormat {
     GeminiNative,
 }
 
+/// Response state belongs to one resolved attempt, not the first provider in
+/// the chain. Copilot can change protocols even on a retry of the same card.
+#[derive(Default)]
+pub(crate) struct ResponsesTools {
+    pub context: super::providers::transform_codex_chat::CodexToolContext,
+    pub namespaces: Option<std::collections::HashMap<
+        String,
+        super::providers::transform_codex_responses_namespace::NamespacedName,
+    >>,
+}
+
+impl ResponsesTools {
+    pub(crate) fn capture(
+        body: &Value,
+        format: CodexUpstreamFormat,
+        provider: &Provider,
+    ) -> Result<Self, ProxyError> {
+        use super::providers::{
+            provider_needs_responses_namespace_flatten, transform_codex_chat,
+            transform_codex_responses_namespace::NamespaceDeclarations,
+        };
+        let converted = format != CodexUpstreamFormat::NativeResponses;
+        if converted {
+            transform_codex_chat::validate_namespace_expansion(body)?;
+        }
+        let namespaces = if !converted
+            && provider_needs_responses_namespace_flatten(provider, body["model"].as_str())
+        {
+            Some(NamespaceDeclarations::capture(body)?.into_restore_map()?)
+        } else {
+            None
+        };
+        Ok(Self {
+            context: transform_codex_chat::build_responses_tool_context(body, converted),
+            namespaces,
+        })
+    }
+}
+
+// Keep the Responses-only maps out of every retry and handler's inline result.
+type AttemptSuccess = (
+    ProxyResponse,
+    Option<String>,
+    Option<String>,
+    Option<Box<ResponsesTools>>,
+);
+
 pub struct ForwardResult {
+    pub(crate) responses_tools: Option<Box<ResponsesTools>>,
     pub response: ProxyResponse,
     pub provider: Provider,
     pub claude_api_format: Option<String>,
@@ -267,13 +335,34 @@ pub struct RequestForwarder {
 }
 
 impl RequestForwarder {
+    fn media_fallback_enabled(&self) -> bool {
+        self.rectifier_config.enabled && self.rectifier_config.request_media_fallback
+    }
+
+    fn projection_needs_media_check(&self, projection: &Value, provider: &Provider) -> bool {
+        // Projection preserves typed blocks, but an overlong token (>256 bytes)
+        // in a scalar tool output can stand for a data URL or serialized media.
+        // Only the original string can be checked by the normal tool traversal.
+        self.media_fallback_enabled()
+            && projection["input"].as_array().is_some_and(|items| {
+                items
+                    .iter()
+                    .any(|item| item["output"].as_str().is_some_and(|s| s.len() > 256))
+            })
+            && super::media_sanitizer::model_rejects_images(
+                provider,
+                projection["model"].as_str().unwrap_or_default(),
+                self.rectifier_config.request_media_heuristic,
+            )
+    }
+
     /// 预防式 media 降级：发送前对 text-only 模型把图片块替换为标记。
     ///
     /// 受 `enabled && request_media_fallback` 管辖；其中"启发式模型名单预测"
     /// 再受 `request_media_heuristic` 单独管辖（显式声明 text-only 始终生效）。
     /// 返回被替换的媒体块数量（0 = 未触发或开关关闭）。
     fn apply_media_prevention(&self, body: &mut Value, provider: &Provider) -> usize {
-        if !(self.rectifier_config.enabled && self.rectifier_config.request_media_fallback) {
+        if !self.media_fallback_enabled() {
             return 0;
         }
         let replaced_media = super::media_sanitizer::replace_images_for_text_only_model(
@@ -305,8 +394,7 @@ impl RequestForwarder {
         error: &ProxyError,
     ) -> bool {
         matches!(adapter_name, "Claude" | "Codex")
-            && self.rectifier_config.enabled
-            && self.rectifier_config.request_media_fallback
+            && self.media_fallback_enabled()
             && !already_retried
             && super::media_sanitizer::is_unsupported_image_error(error)
             && provider_body.is_none_or(super::media_sanitizer::contains_image_blocks)
@@ -512,12 +600,23 @@ impl RequestForwarder {
     ///    [`Self::privacy_filtered_overrides`]。
     /// 4. `upstream`（正文在 client / copilot 过滤后被改写时）：所有变换（格式转换、历史回填、压缩摘要回放、本地 body 覆写）之后、
     ///    日志哈希和序列化之前，兜住代理自己补进请求的内容。转换会把孤儿工具结果降级成用户
-    ///    文本，这些内容在这一遍按用户文本过滤（宁可多脱敏）。
+    ///    文本，这些内容在这一遍按用户文本过滤（宁可多脱敏）。原生 Responses 的扩展只在
+    ///    client 和 override 各自的正文上处理，单独合并已过滤的覆写不触发 upstream。
     ///
     /// 内容派生的标识（OpenCode 会话指纹、Copilot 确定性请求 ID）仍是对已过滤正文算 SHA-256。
     /// 替换结果与原文相同的命中不改写、不计数。占位符跟随界面语言（没设过语言时按系统区域，
     /// 与托盘一致）。
     fn apply_privacy_filter(&self, app_type: &AppType, body: &mut Value, stage: &str) {
+        self.apply_privacy_filter_with_extensions(app_type, body, stage, false);
+    }
+
+    fn apply_privacy_filter_with_extensions(
+        &self,
+        app_type: &AppType,
+        body: &mut Value,
+        stage: &str,
+        filter_extensions: bool,
+    ) {
         if !self.privacy_filter.enabled {
             return;
         }
@@ -528,6 +627,13 @@ impl RequestForwarder {
             placeholders,
             &self.privacy_filter,
         );
+        if filter_extensions {
+            super::privacy_filter::redact_history_extensions(
+                body,
+                placeholders,
+                &self.privacy_filter,
+            );
+        }
         if count > 0 {
             log::info!(
                 "[{}] Privacy filter redacted {} item(s) in {} body, session: {}",
@@ -561,10 +667,16 @@ impl RequestForwarder {
         &self,
         app_type: &AppType,
         overrides: &LocalProxyRequestOverrides,
+        filter_extensions: bool,
     ) -> LocalProxyRequestOverrides {
         let mut body = overrides.body.clone();
         if let Some(body) = body.as_mut() {
-            self.apply_privacy_filter(app_type, body, "override");
+            self.apply_privacy_filter_with_extensions(
+                app_type,
+                body,
+                "override",
+                filter_extensions,
+            );
         }
         LocalProxyRequestOverrides {
             headers: Default::default(),
@@ -720,14 +832,11 @@ impl RequestForwarder {
         provider: &Provider,
         app_type: &AppType,
         used_half_open_permit: bool,
-        (response, claude_api_format, outbound_model): (
-            ProxyResponse,
-            Option<String>,
-            Option<String>,
-        ),
+        (response, claude_api_format, outbound_model, responses_tools): AttemptSuccess,
         codex_upstream_format: Option<CodexUpstreamFormat>,
     ) -> ForwardResult {
         let result = ForwardResult {
+            responses_tools,
             response,
             provider: provider.clone(),
             claude_api_format,
@@ -922,21 +1031,67 @@ impl RequestForwarder {
             });
         }
 
-        let single_use = extensions.get::<LargeUpload>().is_some();
-        if single_use
-            && (!matches!(app_type, AppType::Codex)
+        let mut extensions = extensions;
+        let projected = extensions.get::<LargeUpload>();
+        let single_use = projected.is_some() || extensions.get::<ProcessedLarge>().is_some();
+        if single_use {
+            let provider = &providers[0];
+            let reason = if !matches!(app_type, AppType::Codex)
                 || method != http::Method::POST
                 || endpoint.split('?').next() != Some("/responses")
                 || providers.len() != 1
-                || !LargeUpload::allowed(&providers[0])
                 || self.stack_request
-                || self.privacy_filter.enabled
-                || self.system_prompt.enabled
-                || self.system_prompt.capture_enabled)
-        {
-            return Err(self
-                .finish_neutral_failure(LargeUpload::denied(), &providers[0])
-                .await);
+            {
+                Some("unsupported route or stack")
+            } else if provider
+                .meta
+                .as_ref()
+                .and_then(|m| m.allow_large_codex_responses)
+                != Some(true)
+            {
+                Some("provider not opted in")
+            } else if !LargeUpload::allowed(provider) {
+                Some("unsupported provider or overrides")
+            } else if super::providers::should_convert_codex_responses_to_chat(provider, endpoint)
+                || super::providers::should_convert_codex_responses_to_anthropic(provider, endpoint)
+                || super::providers::should_convert_codex_responses_to_gemini_native(
+                    provider, endpoint,
+                )
+                || adapter
+                    .extract_base_url(provider)
+                    .is_ok_and(|url| is_managed_copilot_request(app_type, provider, &url))
+            {
+                Some("conversion or managed upstream")
+            } else {
+                None
+            };
+            if let Some(reason) = reason {
+                log::warn!("[Codex] Large Responses rejected: {reason}");
+                let error = if provider
+                    .meta
+                    .as_ref()
+                    .and_then(|m| m.allow_large_codex_responses)
+                    == Some(true)
+                {
+                    ProxyError::InvalidRequest(format!("Large Responses: {reason}"))
+                } else {
+                    LargeUpload::denied()
+                };
+                return Err(self.finish_neutral_failure(error, provider).await);
+            }
+            // Capture and prompt rules currently support Anthropic Messages only.
+            // Privacy also covers Responses instructions, input and tool results.
+            if projected.is_some()
+                && (self.privacy_filter.enabled
+                    || (super::system_prompt::supports(app_type)
+                        && (self.system_prompt.enabled || self.system_prompt.capture_enabled)))
+            {
+                let full = match LargeUpload::materialize(&mut extensions).await {
+                    Ok(full) => full,
+                    Err(error) => return Err(self.finish_neutral_failure(error, provider).await),
+                };
+                body = ForwardBody::from_parsed(full, Bytes::new());
+            }
         }
 
         // 每次尝试都会重建请求体，但捕获计数只对应一次客户端请求。
@@ -1564,7 +1719,7 @@ impl RequestForwarder {
         body: Value,
         original_body: Option<&ForwardBody>,
         codex_upstream_format_out: &mut Option<CodexUpstreamFormat>,
-    ) -> Result<(ProxyResponse, Option<String>, Option<String>), ProxyError> {
+    ) -> Result<AttemptSuccess, ProxyError> {
         let started = tokio::time::Instant::now();
         // A rectified body cannot be recovered from the original wire bytes.
         // Keep it only on Copilot paths, which can retry after a 401.
@@ -1617,7 +1772,7 @@ impl RequestForwarder {
         codex_upstream_format_out: &mut Option<CodexUpstreamFormat>,
         attempt_started: tokio::time::Instant,
         retry_auto: &mut bool,
-    ) -> Result<(ProxyResponse, Option<String>, Option<String>), ProxyError> {
+    ) -> Result<AttemptSuccess, ProxyError> {
         let Attempt {
             app_type,
             method,
@@ -1685,13 +1840,16 @@ impl RequestForwarder {
                     provider, endpoint,
                 );
         let large_upload = extensions.get::<LargeUpload>();
-        if large_upload.is_some()
+        let processed = extensions.get::<ProcessedLarge>();
+        if (large_upload.is_some() || processed.is_some())
             && (is_copilot
                 || codex_responses_to_chat
                 || codex_responses_to_anthropic
                 || codex_responses_to_gemini_native)
         {
-            return Err(LargeUpload::denied());
+            return Err(ProxyError::InvalidRequest(
+                "Large Responses: unsupported conversion".into(),
+            ));
         }
         let mut copilot_endpoint_override: Option<String> = None;
         let codex_official_auth_passthrough = matches!(app_type, AppType::Codex)
@@ -1763,34 +1921,54 @@ impl RequestForwarder {
         // Claude Desktop proxy 模式必须先把 Desktop 可见的 claude-* route
         // 映射成真实上游模型名，并且未知 route 要直接报错，不能使用默认模型兜底。
         // 聚合模型的请求已经解出了上游名，不再查映射表（查不到会报错，按档位回落会发错模型）。
-        let mapped_body = if matches!(app_type, AppType::ClaudeDesktop) {
-            if self.keeps_resolved_model() {
-                crate::claude_desktop_config::normalize_upstream_request(body, provider)
+        let map_body = |body: Value| -> Result<Value, ProxyError> {
+            let mapped_body = if matches!(app_type, AppType::ClaudeDesktop) {
+                if self.keeps_resolved_model() {
+                    crate::claude_desktop_config::normalize_upstream_request(body, provider)
+                } else {
+                    crate::claude_desktop_config::map_proxy_request_model(body, provider)
+                        .map_err(|e| ProxyError::InvalidRequest(e.to_string()))?
+                }
+            } else if self.keeps_resolved_model() {
+                body
             } else {
-                crate::claude_desktop_config::map_proxy_request_model(body, provider)
-                    .map_err(|e| ProxyError::InvalidRequest(e.to_string()))?
-            }
-        } else if self.keeps_resolved_model() {
-            body
-        } else {
-            let (mapped_body, _original_model, _mapped_model) =
-                super::model_mapper::apply_model_mapping(body, provider);
-            // Codex 行没有档位映射，客户端发的是路由那家的模型名：故障转移换到不认这个名字的
-            // 那家时，换成它自己的模型。
-            if self.maps_codex_failover_model(app_type, endpoint) {
-                super::model_mapper::map_codex_failover_model(mapped_body, provider)
-            } else {
-                mapped_body
-            }
-        };
+                let (mapped_body, _original_model, _mapped_model) =
+                    super::model_mapper::apply_model_mapping(body, provider);
+                // Codex 行没有档位映射，客户端发的是路由那家的模型名：故障转移换到不认这个名字的
+                // 那家时，换成它自己的模型。
+                if self.maps_codex_failover_model(app_type, endpoint) {
+                    super::model_mapper::map_codex_failover_model(mapped_body, provider)
+                } else {
+                    mapped_body
+                }
+            };
 
-        // 与 CCH 对齐：请求前不做 thinking 主动改写（仅保留兼容入口）
-        let mut mapped_body = normalize_thinking_type(mapped_body);
+            // 与 CCH 对齐：请求前不做 thinking 主动改写（仅保留兼容入口）
+            Ok(normalize_thinking_type(mapped_body))
+        };
+        let mut mapped_body = map_body(body)?;
         // 系统提示词覆盖：在隐私过滤和协议转换之前，请求体仍分得清客户端格式的
         // `system` 字段（字符串或 text 块数组）。
         self.apply_system_prompt(app_type, &mut mapped_body);
         // 隐私过滤第一遍：必须在 Copilot 分类 / 合并和内容派生的请求 ID 之前
-        self.apply_privacy_filter(app_type, &mut mapped_body, "client");
+        // Open-ended native history needs the same coverage on either side of
+        // the upload threshold. Keep converted and managed protocols separate.
+        let filter_extensions = self.privacy_filter.enabled
+            && should_filter_codex_history_extensions(
+                app_type,
+                method,
+                endpoint,
+                provider,
+                codex_responses_to_chat,
+                codex_responses_to_anthropic,
+                codex_responses_to_gemini_native,
+            );
+        self.apply_privacy_filter_with_extensions(
+            app_type,
+            &mut mapped_body,
+            "client",
+            filter_extensions,
+        );
         let mut privacy_dirty = false;
         let is_copilot_codex_responses = matches!(app_type, AppType::Codex)
             && is_copilot
@@ -2007,6 +2185,11 @@ impl RequestForwarder {
             None
         };
         *codex_upstream_format_out = codex_upstream_format;
+        // Before protocol conversion or compaction consumes the original declarations/trigger.
+        let responses_tools = match codex_upstream_format {
+            Some(format) => Some(Box::new(ResponsesTools::capture(&mapped_body, format, provider)?)),
+            None => None,
+        };
 
         // GitHub Copilot 动态 endpoint 路由
         // 从 CopilotAuthManager 获取缓存的 API endpoint（支持企业版等非默认 endpoint）
@@ -2202,7 +2385,7 @@ impl RequestForwarder {
             || codex_responses_to_anthropic
             || codex_responses_to_gemini_native
             || needs_transform;
-        let mut request_body = if codex_responses_to_chat {
+        let request_body = if codex_responses_to_chat {
             let mut mapped_body = mapped_body;
             let explicit_prompt_cache_key = mapped_body
                 .get("prompt_cache_key")
@@ -2357,177 +2540,83 @@ impl RequestForwarder {
             mapped_body
         };
 
-        // Codex 远程压缩，以及同一线程里别家回合留下的状态（见 `codex_compaction`）。
-        // Chat / Anthropic 转换在转换器里处理；这里管原样转发的两种上游：官方清掉
-        // CC Switch 产出、官方一定会拒的条目，原生 Responses 第三方把压缩触发和
-        // CC Switch 包装的压缩摘要改成普通消息。看不出来源的密文原样发出，被拒后由
-        // `opaque_state_rectifier` 处理。请求里没有这些条目时逐字节不变。
-        if matches!(app_type, AppType::Codex)
+        let single_upload = large_upload.is_some() || processed.is_some();
+        let arguments = ArgumentKeys::for_request(extensions, self.privacy_filter.enabled);
+        let native = matches!(app_type, AppType::Codex | AppType::GrokBuild)
             && !codex_responses_to_chat
             && !codex_responses_to_anthropic
-            && !codex_responses_to_gemini_native
-        {
-            if codex_official_auth_passthrough {
-                if super::providers::codex_compaction::scrub_ccswitch_state_for_official(
-                    &mut request_body,
-                ) {
-                    privacy_dirty = true;
-                    log::debug!(
-                        "[Codex] Scrubbed third-party turn state before the official upstream (provider={})",
-                        provider.id
-                    );
-                }
-            } else {
-                if super::providers::codex_compaction::prepare_native_third_party_request(
-                    &mut request_body,
-                ) {
-                    privacy_dirty = true;
-                    log::debug!(
-                        "[Codex] Rewrote compaction items for a native Responses upstream (provider={})",
-                        provider.id
-                    );
-                }
-
-                // 只去掉编号，内容没变，不用再过一遍隐私过滤。
-                let stripped = super::providers::codex_compaction::strip_converted_reasoning_ids(
-                    &mut request_body,
-                );
-                if stripped > 0 {
-                    log::debug!(
-                        "[Codex] Dropped {stripped} converted reasoning id(s) for a native Responses upstream (provider={})",
-                        provider.id
-                    );
-                }
-            }
-
-            // Kimi 会在工具调用后再吐一条空助手消息，下一轮又拒收这段历史；DeepSeek 同样
-            // 拒收，别家留在同一线程里的这种排列续到它就会中（见
-            // `transform_codex_responses_kimi_history`）。只对这几家上游、只在出现这种排列
-            // 时改写。
-            if !codex_official_auth_passthrough
-                && super::providers::transform_codex_responses_kimi_history::upstream_rejects_messages_inside_tool_calls(
-                    &base_url,
-                )
-                && super::providers::transform_codex_responses_kimi_history::repair_tool_history(
-                    &mut request_body,
-                )
-            {
-                log::debug!(
-                    "[Codex] Reordered assistant messages inside tool-call groups (provider={})",
-                    provider.id
-                );
-            }
-            if !codex_official_auth_passthrough
-                && super::providers::transform_codex_responses_reorder::normalize_tool_output_grouping(
-                    &mut request_body,
-                )
-            {
-                log::debug!(
-                    "[Codex] Regrouped tool outputs with their call batch for a native Responses upstream (provider={})",
-                    provider.id
-                );
-            }
-
-            // 原生 Responses 直连：历史里的 `function_call.arguments` 是模型产出的原始字符串。
-            // 模型偶尔会在一个参数对象里重复写同一个键（实测 `_web_run` 的 `time` 两次），
-            // 宽松解析（Codex / serde_json）取后值照常执行，但严格校验的上游（火山方舟实测）
-            // 会以 `input[189].arguments ... duplicate field "time"` 拒掉整条请求；这条历史
-            // 每轮都重放，线程从此不可用。只合并真正含重复键的条目，其余字节不变。
-            //
-            // 不按厂商收窄：Chat / Anthropic 转换路径对**所有**上游都会 canonical 化
-            // `arguments`（见 `transform_codex_chat::responses_function_call_to_chat_tool_call`），
-            // 原生透传只是补齐同一层规范化；按域名判断反而会漏掉中转站、BytePlus 和自定义域名。
-            // 官方上游不参与：OpenAI 接受重复键，保持请求逐字节原样。
-            if !codex_official_auth_passthrough {
-                let repaired =
-                    super::providers::codex_responses_arguments::dedupe_duplicate_argument_keys(
-                        &mut request_body,
-                    );
-                if repaired > 0 {
-                    privacy_dirty = true;
-                    log::debug!(
-                        "[Codex] Merged repeated JSON keys in {repaired} replayed function_call argument object(s) (provider={})",
-                        provider.id
-                    );
-                }
-            }
-        }
-
-        // Native Responses passthrough to xAI, directly or via Copilot/Grok.
-        // One gate so rebase conflicts stay here plus the isolate file, not
-        // scattered across sanitizers. Flatten namespaces first; then apply
-        // xAI request rewrites (schema, agent_message, unknown models).
-        if matches!(app_type, AppType::Codex | AppType::GrokBuild)
-            && !codex_responses_to_chat
-            && !codex_responses_to_anthropic
-            && !codex_responses_to_gemini_native
-            && (!provider.is_github_copilot() || is_copilot_codex_responses)
-        {
-            privacy_dirty |= apply_native_responses_request_compat(
-                provider,
-                &mut request_body,
-                self.keeps_resolved_model(),
-            )?;
-        }
-
-        // Codex 以为在跟内置 openai 说话时才发的字段（ChatGPT 后端私有）：第三方与本地原生
-        // Responses 网关收到会整条 400（#9042），去掉后和 Codex 对自定义表发的一样。
-        if should_strip_codex_openai_only_fields(
-            app_type,
+            && !codex_responses_to_gemini_native;
+        let rules = NativeRules {
             provider,
-            codex_responses_to_chat,
-            codex_responses_to_anthropic,
-            codex_responses_to_gemini_native,
-        ) {
-            if super::providers::strip_codex_openai_only_request_fields(&mut request_body) {
-                log::debug!(
-                    "[Codex] Dropped OpenAI-only request fields for a third-party upstream (provider={})",
-                    provider.id
-                );
+            base_url: &base_url,
+            codex: matches!(app_type, AppType::Codex),
+            official: codex_official_auth_passthrough,
+            compatibility: !provider.is_github_copilot() || is_copilot_codex_responses,
+            keep_resolved_model: self.keeps_resolved_model(),
+            strip_private: should_strip_codex_openai_only_fields(
+                app_type, provider, codex_responses_to_chat, codex_responses_to_anthropic,
+                codex_responses_to_gemini_native,
+            ),
+            responses_endpoint: super::providers::is_codex_responses_endpoint(endpoint),
+        };
+        let mut request_body = request_body;
+        let mut upgraded;
+        let mut extensions = extensions;
+        if native {
+            let mut result = if large_upload.is_some_and(|upload| {
+                upload.may_hide_tool_media && self.projection_needs_media_check(&request_body, provider)
+            }) {
+                NativeResult::NeedsOriginal
+            } else {
+                rules.apply(&mut request_body, large_upload.is_some(), arguments)?
+            };
+            if let NativeResult::NeedsOriginal = result {
+                // Only pure structural rules could have run. Drop their scratch
+                // input before materialization; never repeat capture/auth/privacy.
+                drop(request_body);
+                upgraded = extensions.clone();
+                request_body = map_body(LargeUpload::materialize(&mut upgraded).await?)?;
+                extensions = &upgraded;
+                result = rules.apply(&mut request_body, false, arguments)?;
             }
-            // 本地压缩的 `tools: []` + `tool_choice: "auto"` 会被严格的上游拒绝（#10850）。
-            // 官方和 ChatGPT 托管账号不进这里；带工具的请求逐字节不变。
-            if super::providers::is_codex_responses_endpoint(endpoint)
-                && super::providers::codex_compaction::drop_auto_tool_choice_without_tools(
-                    &mut request_body,
-                )
-            {
-                log::debug!(
-                    "[Codex] Dropped tool_choice from a request without tools (provider={})",
-                    provider.id
-                );
-            }
+            let NativeResult::Ready { privacy_dirty: changed } = result else {
+                return Err(ProxyError::Internal("native request requires original body".into()));
+            };
+            privacy_dirty |= changed;
         }
+        let large_upload = extensions.get::<LargeUpload>();
+        let processed = extensions.get::<ProcessedLarge>();
+        let filtered_body = {
 
-        // Stack 请求发往禁用或拒收托管 `web_search` 的原生 Responses 上游时，去掉这个工具，
-        // 和 Chat、Anthropic 转换丢掉托管工具是同一件事。仅检查 Stack 成员的配置和兼容性规则；
-        // 路由请求和其他 Stack 请求逐字节不变。
-        if codex_stack_request
-            && !codex_responses_to_chat
-            && !codex_responses_to_anthropic
-            && !codex_responses_to_gemini_native
-        {
-            let request_model = request_body
-                .get("model")
-                .and_then(|model| model.as_str())
-                .map(str::to_string);
-            if super::providers::codex_stack_upstream_rejects_web_search(
-                provider,
-                request_model.as_deref(),
-            ) && super::providers::strip_codex_hosted_web_search(&mut request_body)
+            // Stack 请求发往禁用或拒收托管 `web_search` 的原生 Responses 上游时，去掉这个工具，
+            // 和 Chat、Anthropic 转换丢掉托管工具是同一件事。仅检查 Stack 成员的配置和兼容性规则；
+            // 路由请求和其他 Stack 请求逐字节不变。
+            if codex_stack_request
+                && !codex_responses_to_chat
+                && !codex_responses_to_anthropic
+                && !codex_responses_to_gemini_native
             {
-                log::debug!(
-                    "[Codex] Dropped hosted web_search for a stacked model (provider={})",
-                    provider.id
-                );
+                let request_model = request_body
+                    .get("model")
+                    .and_then(|model| model.as_str())
+                    .map(str::to_string);
+                if super::providers::codex_stack_upstream_rejects_web_search(
+                    provider,
+                    request_model.as_deref(),
+                ) && super::providers::strip_codex_hosted_web_search(&mut request_body)
+                {
+                    log::debug!(
+                        "[Codex] Dropped hosted web_search for a stacked model (provider={})",
+                        provider.id
+                    );
+                }
             }
-        }
 
-        // Moonshot / Kimi Chat Completions reject `$ref` nodes that carry sibling
-        // keywords, which Codex Desktop's built-in tool schemas do (#6867). Move
-        // each such `$ref` into `allOf` for that upstream only; every other
-        // provider keeps byte-identical tool schemas (prompt-cache prefix intact).
-        if codex_responses_to_chat
+            // Moonshot / Kimi Chat Completions reject `$ref` nodes that carry sibling
+            // keywords, which Codex Desktop's built-in tool schemas do (#6867). Move
+            // each such `$ref` into `allOf` for that upstream only; every other
+            // provider keeps byte-identical tool schemas (prompt-cache prefix intact).
+            if codex_responses_to_chat
             && super::providers::transform_codex_chat_moonshot_schema::upstream_requires_ref_sibling_all_of(
                 &base_url,
             )
@@ -2544,33 +2633,76 @@ impl RequestForwarder {
             }
         }
 
-        if matches!(app_type, AppType::Codex | AppType::GrokBuild) {
-            privacy_dirty |= self.apply_media_prevention(&mut request_body, provider) > 0;
-        }
-
-        // 过滤私有参数（以 `_` 开头的字段），防止内部信息泄露到上游
-        // 默认使用空白名单，过滤所有 _ 前缀字段
-        let mut filtered_body = request_body;
-        if !is_copilot {
-            if let Some(overrides) = provider
-                .meta
-                .as_ref()
-                .and_then(|meta| meta.local_proxy_request_overrides.as_ref())
-            {
-                let redacted_overrides;
-                let overrides = if self.privacy_filter.enabled && overrides.body.is_some() {
-                    redacted_overrides = self.privacy_filtered_overrides(app_type, overrides);
-                    &redacted_overrides
-                } else {
-                    overrides
-                };
-                privacy_dirty |= apply_local_proxy_body_overrides(&mut filtered_body, overrides);
+            if matches!(app_type, AppType::Codex | AppType::GrokBuild) {
+                if self.apply_media_prevention(&mut request_body, provider) > 0 {
+                    // One-shot uploads must never silently lose media: no retry
+                    // can restore the original history once the frame is sent.
+                    if single_upload {
+                        return Err(ProxyError::InvalidRequest(
+                            "Large Responses: cannot replace media in history".into(),
+                        ));
+                    }
+                    privacy_dirty = true;
+                }
             }
-        }
-        // 请求体到这里定稿；之后只读不改（日志哈希、序列化）
-        let mut filtered_body = prepare_upstream_request_body(filtered_body);
-        if privacy_dirty {
-            self.apply_privacy_filter(app_type, &mut filtered_body, "upstream");
+
+            // 过滤私有参数（以 `_` 开头的字段），防止内部信息泄露到上游
+            // 默认使用空白名单，过滤所有 _ 前缀字段
+            let mut filtered_body = request_body;
+            if !is_copilot {
+                if let Some(overrides) = provider
+                    .meta
+                    .as_ref()
+                    .and_then(|meta| meta.local_proxy_request_overrides.as_ref())
+                {
+                    let redacted_overrides;
+                    let overrides = if self.privacy_filter.enabled && overrides.body.is_some() {
+                        redacted_overrides =
+                            self.privacy_filtered_overrides(app_type, overrides, filter_extensions);
+                        &redacted_overrides
+                    } else {
+                        overrides
+                    };
+                    let changed = apply_local_proxy_body_overrides(&mut filtered_body, overrides);
+                    // Both native inputs were filtered before merging. The patch alone
+                    // creates no derived text; keep any earlier compatibility dirtiness.
+                    privacy_dirty |= changed && !filter_extensions;
+                }
+            }
+            // 请求体到这里定稿；之后只读不改（日志哈希、序列化）
+            // Privacy dirtiness means derived text needs another pass, not that
+            // native compatibility edits are forbidden. Raw wire must still match.
+            if single_upload
+                && (codex_upstream_format != Some(CodexUpstreamFormat::NativeResponses)
+                    || original_model.as_ref() != filtered_body.get("model"))
+            {
+                return Err(ProxyError::InvalidRequest(
+                    "Large Responses: non-native or model rewrite required".into(),
+                ));
+            }
+            let mut filtered_body = prepare_upstream_request_body(filtered_body);
+            if privacy_dirty && self.privacy_filter.enabled {
+                if filter_extensions {
+                    // Still scan text introduced by native replay. Unconverted tool
+                    // results already ran through the client or override pass.
+                    let language = crate::tray::tray_language();
+                    super::privacy_filter::redact_native_replay_text(
+                        &mut filtered_body,
+                        super::privacy_filter::Placeholders::for_language(&language),
+                        &self.privacy_filter,
+                    );
+                } else {
+                    self.apply_privacy_filter(app_type, &mut filtered_body, "upstream");
+                }
+            }
+            filtered_body
+        };
+        // A last invariant, not the proof of rule safety. Never serialize a
+        // stand-in or silently discard an unplanned change to the wire body.
+        if large_upload.is_some_and(|upload| upload.projection.as_ref() != &filtered_body) {
+            return Err(ProxyError::InvalidRequest(
+                "Large Responses: unplanned request rewrite".into(),
+            ));
         }
         // 出站 body 定稿后刷新真值（覆盖 Codex chat 上游模型覆写、转换层模型改写）
         if let Some(m) = filtered_body
@@ -2581,14 +2713,16 @@ impl RequestForwarder {
             outbound_model = Some(m.to_string());
         }
         self.set_last_outbound_model(outbound_model.clone());
-        log_prompt_cache_trace(
-            app_type,
-            provider,
-            &effective_endpoint,
-            resolved_claude_api_format.as_deref(),
-            &filtered_body,
-            self.session_client_provided,
-        );
+        if large_upload.is_none() {
+            log_prompt_cache_trace(
+                app_type,
+                provider,
+                &effective_endpoint,
+                resolved_claude_api_format.as_deref(),
+                &filtered_body,
+                self.session_client_provided,
+            );
+        }
         // 选了模式时以它为准：客户端的 `Accept: text/event-stream` 头会原样带给
         // 上游，不能让它把强制非流式的请求又算成流式（超时按流式首包算）。
         let request_is_streaming = match stream_mode {
@@ -2783,16 +2917,33 @@ impl RequestForwarder {
 
         // 序列化请求体。GET/HEAD 是 idempotent/safe 方法，按 HTTP 语义不应携带 body；
         // 强行附带 JSON body 会让某些上游（如 Google Gemini 的 models.list）拒绝请求。
-        let body_bytes = if let Some(upload) = large_upload {
-            // All standard mapping and header/auth preparation still runs. Refuse
-            // rather than passing through a body that requires any mutation.
-            if codex_upstream_format != Some(CodexUpstreamFormat::NativeResponses)
-                || privacy_dirty
-                || upload.projection != filtered_body
-            {
-                return Err(LargeUpload::denied());
-            }
+        let body_bytes = if large_upload.is_some() {
+            // Transport owns the original frame. No serialization of metadata.
             Vec::new()
+        } else if let Some(guard) = processed {
+            // Never let a redaction or re-escaping grow a Vec past the decoded ceiling.
+            let mut bytes = Vec::with_capacity(guard.decoded_len);
+            struct Limited<'a>(&'a mut Vec<u8>);
+            impl std::io::Write for Limited<'_> {
+                fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                    let max = super::large_responses::MAX_DECODED;
+                    if buf.len() > max - self.0.len() {
+                        return Err(std::io::Error::other("processed body size limit"));
+                    }
+                    if self.0.len() + buf.len() > self.0.capacity() {
+                        self.0.reserve_exact(max - self.0.len());
+                    }
+                    self.0.extend_from_slice(buf);
+                    Ok(buf.len())
+                }
+                fn flush(&mut self) -> std::io::Result<()> {
+                    Ok(())
+                }
+            }
+            serde_json::to_writer(Limited(&mut bytes), &filtered_body).map_err(|_| {
+                ProxyError::RequestBodyTooLarge(super::large_responses::MAX_DECODED)
+            })?;
+            bytes
         } else if matches!(method, &http::Method::GET | &http::Method::HEAD) {
             Vec::new()
         } else {
@@ -2864,11 +3015,13 @@ impl RequestForwarder {
             .and_then(|v| v.as_str())
             .unwrap_or("<none>");
         log::info!("[{tag}] >>> 请求目标: {target_for_log} (model={request_model})");
-        log::debug!(
-            "[{tag}] >>> 请求体已准备: bytes={}, hash={} (content omitted)",
-            body_bytes.len(),
-            short_value_hash(Some(&filtered_body))
-        );
+        if large_upload.is_none() {
+            log::debug!(
+                "[{tag}] >>> 请求体已准备: bytes={}, hash={} (content omitted)",
+                body_bytes.len(),
+                short_value_hash(Some(&filtered_body))
+            );
+        }
 
         // 序列化后释放工作副本；仅在两条互斥的恢复路径上保留 `filtered_body`：
         // - Claude→Responses 带可选采样参数时，400/422 拒参可同路由去参重试一次；
@@ -2883,10 +3036,12 @@ impl RequestForwarder {
             && !codex_responses_to_anthropic
             && request_is_streaming
             && self.rectifier_config.enabled
+            && processed.is_none()
             && carries_opaque_state(&filtered_body)
         {
             (None, Some(filtered_body))
         } else {
+            drop(filtered_body);
             (None, None)
         };
 
@@ -3092,7 +3247,7 @@ impl RequestForwarder {
                     }));
                 }
             }
-            Ok((response, resolved_claude_api_format, outbound_model))
+            Ok((response, resolved_claude_api_format, outbound_model, responses_tools))
         } else {
             Err(upstream_error(response, auto_deadline).await?)
         }
@@ -3176,6 +3331,33 @@ fn stream_mode_wire(
         }
         _ => None,
     }
+}
+
+/// Unlike the protocol conversion predicates, this excludes the compact route.
+/// Managed Copilot and xAI OAuth are not third-party native history either.
+fn should_filter_codex_history_extensions(
+    app_type: &AppType,
+    method: &http::Method,
+    endpoint: &str,
+    provider: &Provider,
+    to_chat: bool,
+    to_anthropic: bool,
+    to_gemini_native: bool,
+) -> bool {
+    method == http::Method::POST
+        && matches!(
+            split_endpoint_and_query(endpoint).0,
+            "/responses" | "/v1/responses"
+        )
+        && !provider.uses_proxy_injected_oauth()
+        && !is_bedrock_provider(provider)
+        && should_strip_codex_openai_only_fields(
+            app_type,
+            provider,
+            to_chat,
+            to_anthropic,
+            to_gemini_native,
+        )
 }
 
 /// 检测 Provider 是否为 Bedrock（通过 CLAUDE_CODE_USE_BEDROCK 环境变量判断）

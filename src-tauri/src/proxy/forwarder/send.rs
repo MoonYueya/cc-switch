@@ -63,10 +63,13 @@ impl RequestForwarder {
             .unwrap_or(false);
 
         let upload = extensions.get::<LargeUpload>();
-        if upload.is_some() && (preserve_exact_header_case || !body_bytes.is_empty()) {
+        let processed = extensions.get::<ProcessedLarge>();
+        let single_use = upload.is_some() || processed.is_some();
+        if single_use && (preserve_exact_header_case || upload.is_some() != body_bytes.is_empty()) {
+            log::warn!("[Codex] Large Responses rejected: incompatible transport");
             return Err(LargeUpload::denied());
         }
-        if upload.is_some() {
+        if single_use {
             headers.remove(http::header::CONTENT_LENGTH);
             headers.remove(http::header::CONTENT_ENCODING);
             headers.remove(http::header::TRANSFER_ENCODING);
@@ -79,7 +82,24 @@ impl RequestForwarder {
             log::debug!(
                 "[Forwarder] Using pooled reqwest client (preserve_exact_header_case={preserve_exact_header_case}, socks_proxy={is_socks_proxy})"
             );
-            let body = bytes::Bytes::from(body_bytes);
+            let body = if let Some(guard) = processed {
+                // A transport slice may outlive the request future on early response.
+                struct Charged {
+                    bytes: Vec<u8>,
+                    _guard: ProcessedLarge,
+                }
+                impl AsRef<[u8]> for Charged {
+                    fn as_ref(&self) -> &[u8] {
+                        &self.bytes
+                    }
+                }
+                Bytes::from_owner(Charged {
+                    bytes: body_bytes,
+                    _guard: guard.clone(),
+                })
+            } else {
+                Bytes::from(body_bytes)
+            };
             // 最多发送两次。未配置显式代理时客户端按「跟随系统代理」构建，而系统代理只在
             // 构建时解析一次：系统代理在运行期退出或换端口后，全局客户端还往旧端口连、
             // 立刻被拒。连接被拒就换一个按当前系统代理状态新建的候选客户端再试一次，重试
@@ -112,12 +132,7 @@ impl RequestForwarder {
                     None
                 };
                 let send = if let Some(upload) = upload {
-                    let source = upload
-                        .source
-                        .lock()
-                        .map_err(|_| LargeUpload::denied())?
-                        .take()
-                        .ok_or_else(LargeUpload::denied)?;
+                    let source = upload.take()?;
                     if source.fits_gateway_window && extensions.get::<PreserveLargeZstd>().is_some()
                     {
                         let raw = source.into_zstd();
@@ -136,6 +151,14 @@ impl RequestForwarder {
                             .body(reqwest::Body::wrap_stream(source.into_stream()))
                             .send()
                     }
+                } else if processed.is_some() {
+                    let raw = body.clone();
+                    request
+                        .header(http::header::CONTENT_LENGTH, raw.len())
+                        .body(reqwest::Body::wrap_stream(futures::stream::once(
+                            async move { Ok::<_, std::io::Error>(raw) },
+                        )))
+                        .send()
                 } else {
                     request.body(body.clone()).send()
                 };
@@ -151,7 +174,7 @@ impl RequestForwarder {
                         // 截止时间已过就不再重试，保留原始连接错误
                         let deadline_passed =
                             effective_deadline.is_some_and(|at| at <= tokio::time::Instant::now());
-                        let candidate = if upload.is_none()
+                        let candidate = if !single_use
                             && candidate_generation.is_none()
                             && !deadline_passed
                             && is_stale_system_proxy_refusal(&error, url)
